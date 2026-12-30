@@ -97,9 +97,9 @@ pub fn serve_warm_daemon_unix(
         }
         defer { std.sys.Net.close_quiet(move client) }
         while !stop {
-            let ok = recv_frame_into(client, mut rx_buf) catch { _ => false }
+            let ok = recv_frame_into(client, mut rx_buf) catch { std.sys.IoError { .. } => false }
             if !ok { break }
-            let req = rx_buf.to_str() catch { _ => "" }
+            let req = rx_buf.to_str() catch { std.Malformed { .. } => "ERR" }
             let (resp, should_stop) = handle_daemon_request(mut wiki, req, now)
             let resp_bytes: [u8] = resp
             let _ = try send_frame(client, resp_bytes)
@@ -130,7 +130,8 @@ pub fn benchmark_warm_daemon_ipc(
     for _ in 0..iters {
         send_frame(client_fd, ping_b)?
         let _ = recv_frame_into(server_fd, mut srv_buf)?
-        let (r, _) = handle_daemon_request(mut wiki, srv_buf.to_str() catch { _ => "" }, now)
+        let req_p = srv_buf.to_str() catch { std.Malformed { .. } => "ERR" }
+        let (r, _) = handle_daemon_request(mut wiki, req_p, now)
         let rb: [u8] = r
         send_frame(server_fd, rb)?
         let _ = recv_frame_into(client_fd, mut cli_buf)?
@@ -145,11 +146,12 @@ pub fn benchmark_warm_daemon_ipc(
     for _ in 0..iters {
         send_frame(client_fd, req_b)?
         let _ = recv_frame_into(server_fd, mut srv_buf)?
-        let (r, _) = handle_daemon_request(mut wiki, srv_buf.to_str() catch { _ => "" }, now)
+        let req_s = srv_buf.to_str() catch { std.Malformed { .. } => "ERR" }
+        let (r, _) = handle_daemon_request(mut wiki, req_s, now)
         let rb: [u8] = r
         send_frame(server_fd, rb)?
         let _ = recv_frame_into(client_fd, mut cli_buf)?
-        let resp_s = cli_buf.to_str() catch { _ => "" }
+        let resp_s = cli_buf.to_str() catch { std.Malformed { .. } => "ERR" }
         if !resp_s.starts_with("OK ") { ok = false }
     }
     let search_us = (std.perf.now_ns() - ts0) / (if iters == 0 { 1000 } else { iters * 1000 })

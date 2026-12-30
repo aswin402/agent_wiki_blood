@@ -52,7 +52,8 @@ pub fn run_dream_cycle(
     now: agent_wiki.model.Timestamp,
     cfg: DreamConfig,
 ) -> DreamReport {
-    let (duplicates_merged, tokens_compacted) = merge_near_duplicates(mut store, now, cfg)
+    let items = collect_dedup_items_seq(store, now)
+    let (duplicates_merged, tokens_compacted) = merge_near_duplicates_from_items(mut store, move items, now, cfg)
     let archived_procedures = prune_broken_procedures(mut store, now, cfg)
     let (communities_detected, synthesized_wiki_pages) = cluster_and_synthesize_wiki(mut store, now, cfg)
     let induced_workflows = mine_workflows(mut store, now, cfg.miner)
@@ -69,15 +70,77 @@ pub fn run_dream_cycle(
     }
 }
 
-priv fn merge_near_duplicates(
+/// Multi-core `Tasks`-parallel Dream consolidation cycle (parallelizes tokenization & FNV-1a
+/// fingerprinting across all CPU cores when `>= 512` candidate nodes!).
+pub fn run_dream_cycle_parallel(
     mut store: agent_wiki.graph.HypergraphStore,
     now: agent_wiki.model.Timestamp,
     cfg: DreamConfig,
-) -> (u64, u64) {
-    let items: Vec<DedupItem> = []
-    let token_df: Map<u64, u64> = Map.new()
-    let tok_buf = std.bytes.Bytes.with_capacity(32)
+) -> DreamReport needs { std.tasks.Tasks } {
+    let cand_slots: Vec<u64> = []
+    for i in 0..store.nodes.len() {
+        let n = store.nodes[i]
+        if n.status == .Active && n.temporal.is_valid_at(now) && (n.kind is .Fact | .WikiPage) {
+            cand_slots.push(i)
+        }
+    }
+    let items: Vec<DedupItem> = if cand_slots.len() >= 4096 {
+        std.tasks.par_map(cand_slots.view_of()) { sl =>
+            fingerprint_node_dedup(store.nodes[sl])
+        }
+    } else {
+        collect_dedup_items_seq(store, now)
+    }
+    let (duplicates_merged, tokens_compacted) = merge_near_duplicates_from_items(mut store, move items, now, cfg)
+    let archived_procedures = prune_broken_procedures(mut store, now, cfg)
+    let (communities_detected, synthesized_wiki_pages) = cluster_and_synthesize_wiki(mut store, now, cfg)
+    let induced_workflows = mine_workflows(mut store, now, cfg.miner)
+    let unresolved_conflicts = agent_wiki.graph.active_conflicts(store, now)
 
+    DreamReport {
+        duplicates_merged,
+        tokens_compacted,
+        archived_procedures,
+        communities_detected,
+        synthesized_wiki_pages,
+        induced_workflows,
+        unresolved_conflicts,
+    }
+}
+
+priv fn fingerprint_node_dedup(n: agent_wiki.model.Node) -> DedupItem {
+    let tok_buf = std.bytes.Bytes.with_capacity(32)
+    let hashes: Vec<u64> = Vec.with_capacity(32)
+    agent_wiki.retrieval.for_each_token_bytes_with_buf(n.title, mut tok_buf) { bs =>
+        hashes.push(agent_wiki.retrieval.fnv1a_64_bytes(bs))
+    }
+    agent_wiki.retrieval.for_each_token_bytes_with_buf(n.content.full, mut tok_buf) { bs =>
+        hashes.push(agent_wiki.retrieval.fnv1a_64_bytes(bs))
+    }
+    hashes.sort()
+    let write: u64 = 0
+    for read in 0..hashes.len() {
+        if write == 0 || hashes[write - 1] != hashes[read] {
+            hashes[write] = hashes[read]
+            write += 1
+        }
+    }
+    hashes.truncate(write)
+    DedupItem {
+        id: n.id,
+        kind: n.kind,
+        tokens: move hashes,
+        strength: n.opinion.epistemic_strength(),
+        l2_tokens: n.content.tokens_l2,
+    }
+}
+
+priv fn collect_dedup_items_seq(
+    store: agent_wiki.graph.HypergraphStore,
+    now: agent_wiki.model.Timestamp,
+) -> Vec<DedupItem> {
+    let out: Vec<DedupItem> = []
+    let tok_buf = std.bytes.Bytes.with_capacity(32)
     for n in store.nodes {
         if n.status != .Active || !n.temporal.is_valid_at(now) || !(n.kind is .Fact | .WikiPage) {
             continue
@@ -90,7 +153,6 @@ priv fn merge_near_duplicates(
             hashes.push(agent_wiki.retrieval.fnv1a_64_bytes(bs))
         }
         hashes.sort()
-        // In-place dedup.
         let write: u64 = 0
         for read in 0..hashes.len() {
             if write == 0 || hashes[write - 1] != hashes[read] {
@@ -99,17 +161,29 @@ priv fn merge_near_duplicates(
             }
         }
         hashes.truncate(write)
-        for h in hashes {
-            let cur = token_df.lookup(h) ?? 0
-            token_df.insert(h, cur + 1)
-        }
-        items.push(DedupItem {
+        out.push(DedupItem {
             id: n.id,
             kind: n.kind,
             tokens: move hashes,
             strength: n.opinion.epistemic_strength(),
             l2_tokens: n.content.tokens_l2,
         })
+    }
+    out
+}
+
+priv fn merge_near_duplicates_from_items(
+    mut store: agent_wiki.graph.HypergraphStore,
+    move items: Vec<DedupItem>,
+    now: agent_wiki.model.Timestamp,
+    cfg: DreamConfig,
+) -> (u64, u64) {
+    let token_df: Map<u64, u64> = Map.new()
+    for it in items {
+        for h in it.tokens {
+            let cur = token_df.lookup(h) ?? 0
+            token_df.insert(h, cur + 1)
+        }
     }
 
     // Rare-token inverted prefix blocking (AllPairs / PPJoin principle).

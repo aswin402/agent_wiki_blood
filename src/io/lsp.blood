@@ -7,11 +7,17 @@ namespace agent_wiki.io
 pub fn handle_lsp_jsonrpc(store: agent_wiki.graph.HypergraphStore, json_msg: str) -> str {
     let raw: [u8] = json_msg
     let cur = std.json.Cursor.new(raw)
-    let method = try { cur.field("method")?.as_str()? } catch { _ => "" }
-    let id_val = try { cur.field("id")?.as_u64()? } catch { _ => 1 }
+    let method = cur.str_or("method", "unknown") catch { std.json.Bad { .. } => "unknown" }
+    let id_val = cur.u64_or("id", 1) catch { std.json.Bad { .. } => 1 }
 
     if method == "initialize" {
-        return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"capabilities\":{\"completionProvider\":{\"triggerCharacters\":[\"[\"]},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"workspaceSymbolProvider\":true},\"serverInfo\":{\"name\":\"agent_wiki_blood_lsp\",\"version\":\"0.1.0\"}}}"
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"capabilities\":{\"completionProvider\":{\"triggerCharacters\":[\"[\"]},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"workspaceSymbolProvider\":true},\"serverInfo\":{\"name\":\"agent_wiki_blood_lsp\",\"version\":\"0.2.0\"}}}"
+    }
+    if method == "initialized" || method == "exit" {
+        return ""
+    }
+    if method == "shutdown" {
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":null}"
     }
 
     if method == "textDocument/completion" {
@@ -30,8 +36,13 @@ pub fn handle_lsp_jsonrpc(store: agent_wiki.graph.HypergraphStore, json_msg: str
         return sb.finish()
     }
 
+    let params_opt = cur.get_field("params") catch { std.json.Bad { .. } => .None }
+
     if method == "workspace/symbol" {
-        let query = std.text.ascii_lower_str(try { cur.field("params")?.field("query")?.as_str()? } catch { _ => "" })
+        let raw_q = if params_opt is .Some(pc) {
+            if (try pc.opt_str("query")) is .Ok(.Some(s)) { s } else { "" }
+        } else { "" }
+        let query = std.text.ascii_lower_str(raw_q)
         let sb = std.text.Builder.new()
         sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":[")
         let cnt: u64 = 0
@@ -51,7 +62,10 @@ pub fn handle_lsp_jsonrpc(store: agent_wiki.graph.HypergraphStore, json_msg: str
     }
 
     if method == "textDocument/hover" {
-        let word = std.text.ascii_lower_str(try { cur.field("params")?.field("word")?.as_str()? } catch { _ => "" })
+        let raw_w = if params_opt is .Some(pc) {
+            if (try pc.opt_str("word")) is .Ok(.Some(s)) { s } else { "" }
+        } else { "" }
+        let word = std.text.ascii_lower_str(raw_w)
         for n in store.nodes {
             if n.status == .Active && !word.is_empty() && std.text.ascii_lower_str(n.title).contains(word) {
                 let d = n.content.digest.replace("\"", "'").replace("\n", " ")
@@ -63,14 +77,15 @@ pub fn handle_lsp_jsonrpc(store: agent_wiki.graph.HypergraphStore, json_msg: str
     }
 
     if method == "textDocument/references" {
-        let word = std.text.ascii_lower_str(try { cur.field("params")?.field("word")?.as_str()? } catch { _ => "" })
-        let target: Option<agent_wiki.model.NodeId> = .None
-        for n in store.nodes {
+        let raw_w = if params_opt is .Some(pc) {
+            if (try pc.opt_str("word")) is .Ok(.Some(s)) { s } else { "" }
+        } else { "" }
+        let word = std.text.ascii_lower_str(raw_w)
+        let target: Option<agent_wiki.model.NodeId> = for n in store.nodes {
             if n.status == .Active && !word.is_empty() && std.text.ascii_lower_str(n.title).contains(word) {
-                target = .Some(n.id)
-                break
+                break .Some(n.id)
             }
-        }
+        } else { .None }
         let sb = std.text.Builder.new()
         sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":[")
         let cnt: u64 = 0
@@ -105,7 +120,83 @@ pub fn frame_lsp_response(json_body: str) -> str {
     "Content-Length: ${json_body.len()}\r\n\r\n$json_body"
 }
 
-test "pure-blood wiki LSP 3.17 handles initialize, wikilink completion, hover, references, and workspace/symbol" {
+/// Extracts `Content-Length: N` from LSP frame headers.
+priv fn extract_lsp_content_length(header_str: str) -> Option<u64> {
+    for ln in header_str.lines() {
+        if (try ln.find(":")) is .Ok(col) {
+            let kv: view str = ln[0..col]
+            let k = std.text.ascii_lower_str(std.text.Builder.from_str(kv).finish().trim())
+            if k == "content-length" {
+                let vv: view str = ln[(col + 1)..ln.len()]
+                let parsed: Option<u64> = try std.num.parse_u64(std.text.Builder.from_str(vv).finish().trim())
+                return parsed
+            }
+        }
+    }
+    .None
+}
+
+/// Drains all complete `Content-Length` LSP 3.17 frames from `pending`, returning `(framed_responses, saw_exit)`.
+pub fn drain_lsp_frames(
+    store: agent_wiki.graph.HypergraphStore,
+    mut pending: std.bytes.Bytes,
+) -> (Vec<str>, bool) {
+    let responses: Vec<str> = []
+    let saw_exit = false
+    loop () {
+        let pv = pending.view_of()
+        if pv.len() < 16 { break }
+        let s = std.text.from_utf8_slice(pv) catch { std.Malformed { .. } => break }
+        let sep_len: u64 = 4
+        let h_end_opt: Option<u64> = if (try s.find("\r\n\r\n")) is .Ok(p) {
+            .Some(p)
+        } else if (try s.find("\n\n")) is .Ok(p) {
+            sep_len = 2
+            .Some(p)
+        } else { .None }
+        let .Some(h_end) = h_end_opt else { break }
+        let hv: view str = s[0..h_end]
+        let .Some(clen) = extract_lsp_content_length(std.text.Builder.from_str(hv).finish()) else { break }
+        let frame_start = h_end + sep_len
+        let frame_end = frame_start + clen
+        if pv.len() < frame_end { break }
+        let body = std.text.from_utf8_slice(pv[frame_start..frame_end]) catch { std.Malformed { .. } => "{}" }
+        let rem_len = pv.len() - frame_end
+        let rem = std.bytes.Bytes.with_capacity(if rem_len > 64 { rem_len } else { 64 })
+        if rem_len > 0 { rem.push_bytes(pv[frame_end..pv.len()]) }
+        pending = move rem
+
+        if body.contains("\"method\":\"exit\"") || body.contains("\"method\": \"exit\"") {
+            saw_exit = true
+            break
+        }
+        let resp_json = handle_lsp_jsonrpc(store, body)
+        if !resp_json.is_empty() {
+            responses.push(frame_lsp_response(resp_json))
+        }
+    }
+    (responses, saw_exit)
+}
+
+/// Runs the live `Content-Length` framed Wiki LSP 3.17 server over `stdin`/`stdout` until EOF or `exit`!
+pub fn serve_lsp_stdio(store: agent_wiki.graph.HypergraphStore) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let pending = std.bytes.Bytes.with_capacity(4096)
+    loop () {
+        rx.clear()
+        let n = std.sys.Stdio.read_in(mut rx)?
+        if n == 0 { break }
+        pending.push_bytes(rx.view_of())
+        let (resps, saw_exit) = drain_lsp_frames(store, mut pending)
+        for r in resps {
+            let rb: [u8] = r
+            std.sys.Stdio.write_out(rb)?
+        }
+        if saw_exit { break }
+    }
+}
+
+test "pure-blood wiki LSP 3.17 handles initialize, wikilink completion, hover, references, workspace/symbol, and Content-Length framing" {
     let store = agent_wiki.graph.HypergraphStore.new()
     let now = agent_wiki.model.Timestamp.new(100)
     let op = agent_wiki.model.Opinion.from_source(.CuratedWiki, 0.95)
@@ -119,4 +210,15 @@ test "pure-blood wiki LSP 3.17 handles initialize, wikilink completion, hover, r
     assert handle_lsp_jsonrpc(store, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"workspace/symbol\",\"params\":{\"query\":\"wal\"}}").contains("WAL Recovery")
     assert handle_lsp_jsonrpc(store, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/hover\",\"params\":{\"word\":\"storage\"}}").contains("WAL + dense slot store")
     assert handle_lsp_jsonrpc(store, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/references\",\"params\":{\"word\":\"storage\"}}").contains("wal-recovery")
+
+    // Verify multi-frame Content-Length stream framing + exit termination!
+    let m1 = frame_lsp_response("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"initialize\"}")
+    let m2 = frame_lsp_response("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"shutdown\"}")
+    let m3 = frame_lsp_response("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+    let stream = std.bytes.Bytes.new()
+    stream.push_str(m1)
+    stream.push_str(m2)
+    stream.push_str(m3)
+    let (out, exited) = drain_lsp_frames(store, mut stream)
+    assert out.len() == 2 && exited && out[0].contains("Content-Length:") && out[0].contains("0.2.0")
 }

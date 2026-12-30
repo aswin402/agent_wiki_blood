@@ -31,7 +31,7 @@ priv fn slugify_uri(s: str) -> str {
         }
         if out.len() >= 48 { break }
     }
-    let res = out.to_str() catch { _ => "node" }
+    let res = out.to_str() catch { std.Malformed { .. } => "node" }
     if res.is_empty() { "node" } else { res }
 }
 

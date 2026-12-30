@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  check-test-build:
+    name: Blood Check, Lint, Release Tests & Build (Linux x86-64)
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "0.0.24"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang (LLVM toolchain)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (SHA-256 verified)
+        run: |
+          set -euo pipefail
+          ver="${BLOOD_VERSION}"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${ver}"
+          tmp=$(mktemp -d)
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (cd "${tmp}" && grep "  ${archive}$" SHA256SUMS.txt | sha256sum -c -)
+          mkdir -p "${HOME}/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "${HOME}/.local/blood"
+          rm -rf "${tmp}"
+          echo "${HOME}/.local/blood" >> "${GITHUB_PATH}"
+          "${HOME}/.local/blood/blood" --version
+
+      - name: Type-check workspace (all errors)
+        run: blood check --all-errors
+
+      - name: Zero-warning lint gate
+        run: blood lint
+
+      - name: Run full release test suite (incl. @budget allocation gate & live TCP tests)
+        run: blood test --release
+
+      - name: Build native release binary
+        run: |
+          mkdir -p target
+          BLOOD_CPU=generic blood build -o target/agent_wiki_blood
+          ls -lh target/agent_wiki_blood
+
+      - name: End-to-end CLI smoke test
+        run: |
+          set -euo pipefail
+          tmp_db="/tmp/ci_smoke.awbin"
+          ./target/agent_wiki_blood sync . "${tmp_db}"
+          ./target/agent_wiki_blood stats "${tmp_db}"
+          ./target/agent_wiki_blood search "${tmp_db}" "hypergraph" | head -n 5
+          ./target/agent_wiki_blood pack "${tmp_db}" 300 "hypergraph" | head -n 5
+          ./target/agent_wiki_blood dream "${tmp_db}"
+          ./target/agent_wiki_blood lint "${tmp_db}"
+          ./target/agent_wiki_blood mcp-config "${tmp_db}"
+          ./target/agent_wiki_blood export-af "${tmp_db}" | head -n 3
+          ./target/agent_wiki_blood export-dot "${tmp_db}" | head -n 3
+          rm -f "${tmp_db}"
+
+      - name: Upload release binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent_wiki_blood-linux-x86_64
+          path: target/agent_wiki_blood
+
+      - name: Attach binary to GitHub Release on tag push
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          asset="target/agent_wiki_blood-${tag}-linux-x86_64"
+          cp target/agent_wiki_blood "${asset}"
+          if gh release view "${tag}" >/dev/null 2>&1; then
+            gh release upload "${tag}" "${asset}" --clobber
+          else
+            gh release create "${tag}" "${asset}" --title "agent_wiki_blood ${tag}" --generate-notes
+          fi

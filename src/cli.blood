@@ -1,8 +1,9 @@
 namespace agent_wiki
 
 /// Production CLI Entrypoint for `agent_wiki_blood` supporting `bench`, `search`, `pack`,
-/// `sync`, `lint`, `stats`, `mcp`, and `daemon` subcommands!
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+/// `sync`, `dream`, `lint`, `stats`, `mcp`, `http-mcp`, `watch`, `lsp`, `daemon`, `mcp-config`,
+/// and `export-{json,af,dot}` subcommands!
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     if args.is_empty() || args[0] == "bench" {
         let report = agent_wiki.bench.run_full_benchmarks()
         let rb: [u8] = report
@@ -32,7 +33,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         let db = args[2]
         let wiki = AgentWiki.new()
         if (try agent_wiki.io.load_binary_snapshot(db)) is .Ok((st, _)) { wiki.store = move st }
-        let rep = wiki.sync_dir(dir, now) catch {
+        let rep = wiki.sync_dir_parallel(dir, now) catch {
             e => {
                 std.sys.Stdio.eprintln("sync error: ${std.text.show(e)}")
                 return 1
@@ -45,6 +46,29 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
             }
         }
         let msg = "synced ${rep.files_synced} files (${rep.files_skipped} skipped, ${rep.claims_extracted} claims, ${rep.edges_wired} edges) -> $db (${info.bytes} B)\n"
+        let mb: [u8] = msg
+        std.sys.Stdio.write_out(mb)?
+        return 0
+    }
+
+    if cmd == "dream" && args.len() >= 2 {
+        let db = args[1]
+        let wiki = AgentWiki.new()
+        let (st, _) = agent_wiki.io.load_binary_snapshot(db) catch {
+            e => {
+                std.sys.Stdio.eprintln("load error: ${std.text.show(e)}")
+                return 1
+            }
+        }
+        wiki.store = move st
+        let rep = wiki.dream_parallel(now, agent_wiki.evolve.DreamConfig.default_new())
+        let info = agent_wiki.io.save_binary_snapshot(wiki.store, db) catch {
+            e => {
+                std.sys.Stdio.eprintln("save error: ${std.text.show(e)}")
+                return 1
+            }
+        }
+        let msg = "dream complete -> $db (${info.bytes} B): merged=${rep.duplicates_merged} compacted_toks=${rep.tokens_compacted} archived=${rep.archived_procedures.len()} communities=${rep.communities_detected} wiki_pages=${rep.synthesized_wiki_pages.len()} workflows=${rep.induced_workflows.len()}\n"
         let mb: [u8] = msg
         std.sys.Stdio.write_out(mb)?
         return 0
@@ -121,6 +145,66 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         return 0
     }
 
+    if cmd == "http-mcp" && args.len() >= 2 {
+        let db = args[1]
+        let port_u64: u64 = if args.len() >= 3 {
+            let po: Option<u64> = try std.num.parse_u64(args[2])
+            po ?? 8787
+        } else { 8787 }
+        let port = port_u64.to_u16()
+        let wiki = AgentWiki.new()
+        if (try agent_wiki.io.load_binary_snapshot(db)) is .Ok((st, _)) { wiki.store = move st }
+        std.sys.Stdio.eprintln("agent_wiki_blood http-mcp listening on http://127.0.0.1:$port/mcp (health: /health)")
+        let _ = agent_wiki.io.serve_http_mcp_tcp(mut wiki, port, .Core, now, 0) catch {
+            e => {
+                std.sys.Stdio.eprintln("http-mcp error: ${std.text.show(e)}")
+                return 1
+            }
+        }
+        return 0
+    }
+
+    if cmd == "watch" && args.len() >= 3 {
+        let dir = args[1]
+        let db = args[2]
+        let interval_ms: u64 = if args.len() >= 4 {
+            let io: Option<u64> = try std.num.parse_u64(args[3])
+            io ?? 500
+        } else { 500 }
+        let wiki = AgentWiki.new()
+        if (try agent_wiki.io.load_binary_snapshot(db)) is .Ok((st, _)) { wiki.store = move st }
+        let watcher = agent_wiki.io.WorkspaceWatcher.new(dir)
+        std.sys.Stdio.eprintln("agent_wiki_blood watching $dir -> $db every ${interval_ms}ms (AgentShield active)")
+        let _ = agent_wiki.io.run_watch_loop(mut watcher, mut wiki, db, interval_ms, 0, now) catch {
+            e => {
+                std.sys.Stdio.eprintln("watch error: ${std.text.show(e)}")
+                return 1
+            }
+        }
+        return 0
+    }
+
+    if cmd == "lsp" && args.len() >= 2 {
+        let db = args[1]
+        let (store, _) = agent_wiki.io.load_binary_snapshot(db) catch {
+            e => {
+                std.sys.Stdio.eprintln("load error: ${std.text.show(e)}")
+                return 1
+            }
+        }
+        agent_wiki.io.serve_lsp_stdio(store)?
+        return 0
+    }
+
+    if cmd == "mcp-config" && args.len() >= 2 {
+        let db = args[1]
+        let bin = if args.len() >= 3 { args[2] } else { "agent_wiki_blood" }
+        let cfg = "{\n  \"mcpServers\": {\n    \"agent-wiki\": {\n      \"command\": \"$bin\",\n      \"args\": [\"mcp\", \"$db\"]\n    }\n  }\n}\n"
+        let cb: [u8] = cfg
+        std.sys.Stdio.write_out(cb)?
+        return 0
+    }
+
     if cmd == "daemon" && args.len() >= 3 {
         let db = args[1]
         let sock = args[2]
@@ -168,7 +252,7 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         return 0
     }
 
-    let help = "Usage: agent_wiki [bench | stats <db> | sync <dir> <db> | search <db> <q> | pack <db> <budget> <q> | lint <db> | mcp <db> | daemon <db> <sock> | export-json <db> | export-af <db> | export-dot <db>]\n"
+    let help = "Usage: agent_wiki [bench | stats <db> | sync <dir> <db> | dream <db> | search <db> <q> | pack <db> <budget> <q> | lint <db> | mcp <db> | http-mcp <db> [port] | watch <dir> <db> [ms] | lsp <db> | daemon <db> <sock> | mcp-config <db> [bin] | export-json <db> | export-af <db> | export-dot <db>]\n"
     let hb: [u8] = help
     std.sys.Stdio.write_out(hb)?
     0

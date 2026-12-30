@@ -63,6 +63,7 @@ impl Ord for MinSlot {
 /// Given `u_slab` containing `(a_i + 128) as u8` and signed `b_i8` with precomputed `b_sum_128 = 128 * sum(b_i8)`:
 /// `sum(a_i * b_i) = sum(u_i * b_i) - b_sum_128` -> **ONE single `VPDPBUSD` instruction for 64d!!**
 @inline(always)
+@overflow(wrap)
 pub fn int8_usdot_shifted_simd(u_slab: [u8], u_off: u64, b_i8: [i8], b_sum_128: i32, dim: u64) -> i32 {
     if dim == 64 {
         let vu = std.simd.u8x64.load_slice(u_slab, u_off)
@@ -385,7 +386,6 @@ pub fn HnswIndex.upsert(mut idx: HnswIndex, node_id: agent_wiki.model.NodeId, ra
         }
         if !cands.is_empty() { curr = cands[0].slot.to_u64() }
         let m_lim = if l == 0 { idx.cfg.m_max0 } else { idx.cfg.m }
-        let lim = if cands.len() > m_lim { m_lim } else { cands.len() }
 
         if l == 0 {
             let chosen = idx.select_neighbors_heuristic(cands, m_lim, scale)

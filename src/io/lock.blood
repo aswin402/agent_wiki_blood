@@ -17,7 +17,7 @@ pub fn with_exclusive_wiki_lock<R>(
 /// Non-blocking lock probe: returns `true` if the exclusive lock was acquired and immediately released!
 pub fn try_probe_wiki_lock(db_path: str) -> bool needs { std.sys.Fs } {
     let lock_path = "$db_path.lock"
-    let opt = std.sys.Fs.try_lock_path(lock_path, .Exclusive) catch { _ => return false }
+    let opt = std.sys.Fs.try_lock_path(lock_path, .Exclusive) catch { std.sys.IoError { .. } => return false }
     match move opt {
         .Some(lk) => {
             lk.release()

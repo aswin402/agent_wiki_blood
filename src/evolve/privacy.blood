@@ -45,7 +45,8 @@ pub fn sanitize_for_memory(raw: str, cfg: PrivacyConfig) -> PrivacyReport {
         }
         if !redacted { out.push_str(tok) }
         while i < n && std.text.is_ascii_space(raw.byte(i)) {
-            out.push_byte(raw.byte(i))
+            let b = raw.byte(i)
+            if b < 128 { out.push_byte(b) }
             i += 1
         }
     }

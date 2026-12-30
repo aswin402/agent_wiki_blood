@@ -1,7 +1,7 @@
 namespace agent_wiki
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         run_cli(args)?
     }

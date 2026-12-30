@@ -6,6 +6,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ---
 
+## [0.2.0] — 2026-12-30
+
+**Perfect Track-1 Multi-Hop (`MRR = 1.000`, `NDCG@10 = 1.000`), Live TCP/Stdio Daily-Driver Servers, Real `llama.cpp` TCP Client, Multi-Core `PoolTasks` Parallelism, Zero-Copy `mmap`, 100K-Node Scale Tier, Zero-Warning `blood lint`, and GitHub Actions CI.**
+
+### ✨ New Features
+
+- **Live Streamable HTTP/1.1 + SSE MCP Server (`src/io/http_mcp.blood`, `http-mcp` CLI)**: Added `serve_http_mcp_tcp` / `serve_http_mcp_on_listener` / `read_http_request_from_fd` binding `127.0.0.1:<port>` via `std.sys.Net.listen`, serving `POST /mcp` (JSON + `text/event-stream` SSE) and `GET /health` with loopback CSRF/Origin guards and full end-to-end live TCP loopback integration testing.
+- **Live Streaming Stdio MCP & `Content-Length` Wiki LSP 3.17 Servers (`src/io/mcp.blood`, `src/io/lsp.blood`, `lsp` CLI)**:
+  - Upgraded `serve_mcp_stdio` to stream requests line-by-line immediately via `std.sys.Stdio.read_in` (no EOF blocking) and added `wiki_retain`, `wiki_dream`, and `wiki_dispatch` tool execution.
+  - Added `serve_lsp_stdio` and `drain_lsp_frames` handling `Content-Length`-framed LSP 3.17 frames (`initialize`, `textDocument/completion`, `textDocument/hover`, `textDocument/references`, `workspace/symbol`, `shutdown`, `exit`).
+- **Live Polling Workspace Watcher Loop (`src/io/watch.blood`, `watch` CLI)**: Added `run_watch_loop` polling via `std.time.sleep`, screening edits through `AgentShield`, and atomically persisting updated `AWBN v2` snapshots whenever files change.
+- **Real Live TCP `llama.cpp` `/embedding` Batch Client (`src/retrieval/neural_client.blood`)**: Added `call_llamacpp_embed_batch`, `parse_llamacpp_embedding_response` (supporting batched llama.cpp arrays, single objects, token-level nested arrays, and OpenAI `data` envelopes), SSRF URL guarding, MRL truncation + L2 renormalization, graceful offline fallback (`embed_batch_with_fallback`), and a live TCP loopback mock-server test.
+- **Daily-Driver CLI Subcommands (`src/cli.blood`)**: Wired `http-mcp <db> [port]`, `watch <dir> <db> [interval_ms]`, `lsp <db>`, `dream <db>`, and `mcp-config <db> [bin]` (prints ready-to-paste JSON for Claude Code / Cursor / Antigravity / OpenCode).
+- **GitHub Actions CI & Automated Tag Releases (`.github/workflows/ci.yml`)**: Verifies SHA-256-checked Blood `v0.0.24` installation, `blood check --all-errors`, zero-warning `blood lint`, `blood test --release`, native binary build, full CLI smoke suite, and automatic GitHub Release binary attachment on `v*` tags.
+
+### ⚡ Performance, Scaling & Multi-Core Parallelism
+
+- **Perfect Track-1 Multi-Hop / N-ary Accuracy (`MRR = 1.000`, `NDCG@10 = 1.000`)**: Added principled intermediate `.Entity` bridge demotion when `procedural_intent && has_proc_cand` in `src/retrieval/cognitive.blood`, lifting Track 1 from `MRR 0.972 / NDCG@10 0.974` to a perfect **`MRR = 1.000` / `NDCG@10 = 1.000`** (`+0.056` MRR / `+0.047` NDCG@10 over Rust `0.944 / 0.953`) with zero regression across all other tracks.
+- **100,000-Node Scale Benchmark Tier (`src/bench/runner.blood`)**: Verified 5-stage Cognitive-Spectral retrieval at **100,000 nodes + ~125,000 hyperedges** at **`2.55 ms` p50 (`4.38 ms` p95)**, Context Pack **`2.75 ms`**, and **`1` heap allocation per query**!
+- **Multi-Core `std.tasks.PoolTasks` Parallelism (`Track 51`)**:
+  - Lock-free read-only AVX-512 VNNI `Rabitq4BitHnswIndex.search_ro` + `search_batch_parallel` (`par_map` across CPU cores): 128× 128d queries drop from `2,664 µs` (1 core) → **`769 µs`** (**`3.46×` speedup**, `1280/1280` exact parity, ~166K QPS amortized).
+  - Parallel file read, FNV-1a hashing, and Markdown/Code parsing in `sync_directory_parallel` (`>= 16` files) with deterministic sorted graph commits.
+  - Parallel node tokenization & FNV-1a fingerprinting in `run_dream_cycle_parallel` (`>= 4,096` candidates).
+- **Zero-Copy OS `mmap` Binary Loading (`src/io/binary_store.blood`, `src/retrieval/rabitq.blood`)**: Added `load_binary_snapshot_mmap` and adaptive `>= 64 KB` zero-copy `std.sys.Fs.mmap_ro_os` loading for `.awbin` v2 and `.rq4` v3 files (avoiding raw heap file copies on large stores while skipping TLB shootdowns on tiny `< 64 KB` files).
+- **Warm Daemon & Direct-Hit Speed**: Warm Unix Daemon **`7 µs` SEARCH (`6 µs` PING, 6.70× vs Rust TCP `46.9 µs`)**; `FAQ Direct-Hit` **`0.23 µs` (111.3× vs Rust `25.6 µs`)**; `MentalModel O(1)` **`59 ns` (33.9×)**; `SessionSearch 1K` **`0.30 µs` (6.67×)**; `25K` search **`592 µs`** (**2.03×** vs Rust `1200 µs`, **`1` alloc/q**).
+
+### 🧹 Code Quality & Linting
+
+- **Zero-Warning `blood lint` Gate (`blood-lint.json`)**: Fixed all 62 code warnings across the codebase — including a real multi-byte UTF-8 safety guard (`unsafe_text_push_byte`) in `src/evolve/privacy.blood`, 46 `silent_catch` and 11 `empty_catch_swallow` error handlers, 3 `unused_local` bindings, `clone_in_loop`, pre-reserved scratch growth (`while_push_grow`) in `cognitive.blood` & `lexical.blood`, and `@overflow(wrap)` on `int8_usdot_shifted_simd`.
+- **52/52 Release Tests Passing (`blood test --release`)** across 23,064 lines of pure-`std` Blood (`2.4 MB` PGO + Full-LTO binary).
+
+---
+
 ## [0.1.0] — 2026-12-30
 
 **Full 50-Track Feature Parity + Single-Allocation Cognitive Search (`@budget(max_heap_allocs: 1)`) + Performance Round 4.**

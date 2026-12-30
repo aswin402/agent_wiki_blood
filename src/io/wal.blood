@@ -98,7 +98,7 @@ pub fn replay_wal_into_store(
     mut store: agent_wiki.graph.HypergraphStore,
     wal_path: str,
 ) -> WalReplayReport needs { std.sys.Fs } fails { agent_wiki.WikiError } {
-    let ex = std.sys.Fs.exists(wal_path) catch { _ => false }
+    let ex = std.sys.Fs.exists(wal_path) catch { std.sys.IoError { .. } => false }
     if !ex {
         return WalReplayReport { records_replayed: 0, records_skipped_corrupt: 0, wal_bytes: 0 }
     }

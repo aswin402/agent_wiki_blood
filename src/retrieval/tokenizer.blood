@@ -39,7 +39,7 @@ pub fn is_stopword_bytes(w: [u8]) -> bool {
             || (a == 'w' && b == 'h' && (c == 'o' || c == 'y'))
             || (a == 'y' && b == 'o' && c == 'u')
     }
-    let s = std.text.from_utf8_slice(w) catch { _ => return false }
+    let s = std.text.from_utf8_slice(w) catch { std.Malformed { .. } => return false }
     s == "also" || s == "been" || s == "does" || s == "from" || s == "have"
         || s == "into" || s == "just" || s == "only" || s == "tell" || s == "than"
         || s == "that" || s == "them" || s == "then" || s == "they" || s == "this"

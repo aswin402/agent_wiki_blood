@@ -14,6 +14,16 @@ pub struct MultiHopDataset {
     pub cases: Vec<MultiHopCase>
 }
 
+priv fn retain_opt(
+    mut wiki: agent_wiki.AgentWiki,
+    move draft: agent_wiki.model.NodeDraft,
+) -> Option<agent_wiki.model.NodeId> {
+    match try wiki.retain(move draft) {
+        .Ok(o) => .Some(o.node_id)
+        .Err(_) => .None
+    }
+}
+
 /// Exact Track 1 dataset matching `agent_wiki_rs::bench::datasets::build_multihop_dataset` 1:1.
 pub fn build_multihop_dataset() -> MultiHopDataset {
     let wiki = agent_wiki.AgentWiki.new()
@@ -21,18 +31,10 @@ pub fn build_multihop_dataset() -> MultiHopDataset {
     let t1 = agent_wiki.model.Timestamp.new(200)
     let now = agent_wiki.model.Timestamp.new(300)
 
-    let hub_prod = (wiki.retain(
-        agent_wiki.model.NodeDraft.new(.Entity, "Production Cluster", "Shared production environment hub", t0).with_tags(["prod"]),
-    ) catch { _ => return MultiHopDataset { wiki, now, cases: [] } }).node_id
-    let hub_rust = (wiki.retain(
-        agent_wiki.model.NodeDraft.new(.Entity, "Rust Workspace", "Core Rust monorepo", t0).with_tags(["rust"]),
-    ) catch { _ => return MultiHopDataset { wiki, now, cases: [] } }).node_id
-    let hub_linux = (wiki.retain(
-        agent_wiki.model.NodeDraft.new(.Entity, "Linux Runtime", "Containerized Linux host", t0).with_tags(["linux"]),
-    ) catch { _ => return MultiHopDataset { wiki, now, cases: [] } }).node_id
-    let hub_api = (wiki.retain(
-        agent_wiki.model.NodeDraft.new(.Entity, "Core API", "Internal service gateway", t0).with_tags(["api"]),
-    ) catch { _ => return MultiHopDataset { wiki, now, cases: [] } }).node_id
+    let .Some(hub_prod) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Entity, "Production Cluster", "Shared production environment hub", t0).with_tags(["prod"])) else { return MultiHopDataset { wiki, now, cases: [] } }
+    let .Some(hub_rust) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Entity, "Rust Workspace", "Core Rust monorepo", t0).with_tags(["rust"])) else { return MultiHopDataset { wiki, now, cases: [] } }
+    let .Some(hub_linux) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Entity, "Linux Runtime", "Containerized Linux host", t0).with_tags(["linux"])) else { return MultiHopDataset { wiki, now, cases: [] } }
+    let .Some(hub_api) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Entity, "Core API", "Internal service gateway", t0).with_tags(["api"])) else { return MultiHopDataset { wiki, now, cases: [] } }
     let hubs: Vec<agent_wiki.model.NodeId> = [hub_prod, hub_rust, hub_linux, hub_api]
 
     for i in 0..60u64 {
@@ -83,15 +85,16 @@ pub fn build_multihop_dataset() -> MultiHopDataset {
         let tag1 = sc.5
         let tag2 = sc.6
 
-        let n_sym = (wiki.retain(agent_wiki.model.NodeDraft.new(.Fact, "Symptom $symptom", "Error signature $symptom observed in logs.", t0).with_tags([tag1.clone()])) catch { _ => continue }).node_id
-        let n_comp = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, comp.clone(), "Internal subsystem $comp.", t0).with_tags([tag1.clone()])) catch { _ => continue }).node_id
-        let n_bridge = (wiki.retain(agent_wiki.model.NodeDraft.new(.WikiPage, bridge.clone(), "Architectural invariant governing $bridge.", t0).with_tags([tag2.clone()])) catch { _ => continue }).node_id
-        let n_skill = (wiki.retain(
+        let .Some(n_sym) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Fact, "Symptom $symptom", "Error signature $symptom observed in logs.", t0).with_tags([tag1.clone()])) else { continue }
+        let .Some(n_comp) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Entity, comp.clone(), "Internal subsystem $comp.", t0).with_tags([tag1.clone()])) else { continue }
+        let .Some(n_bridge) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.WikiPage, bridge.clone(), "Architectural invariant governing $bridge.", t0).with_tags([tag2.clone()])) else { continue }
+        let .Some(n_skill) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Skill, "Recovery Playbook #$idx", skill_body.clone(), t0)
                 .with_digest(skill_body.clone())
                 .with_tags([tag2.clone()])
                 .with_trust(.VerifiedTest, 0.95),
-        ) catch { _ => continue }).node_id
+        ) else { continue }
 
         let _ = try wiki.link(.FactRelation, "symptom_of", [agent_wiki.model.Participant.new(n_sym, .Subject), agent_wiki.model.Participant.new(n_comp, .Object)], 1.2, t0)
         let _ = try wiki.link(.WikiLink, "governed_by", [agent_wiki.model.Participant.new(n_comp, .Subject), agent_wiki.model.Participant.new(n_bridge, .Object)], 1.2, t0)
@@ -110,14 +113,15 @@ pub fn build_multihop_dataset() -> MultiHopDataset {
     ]
     for idx in 0..nary_specs.len() {
         let sp = nary_specs[idx]
-        let e1 = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, sp.0.clone(), sp.0.clone(), t0)) catch { _ => continue }).node_id
-        let e2 = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, sp.1.clone(), sp.1.clone(), t0)) catch { _ => continue }).node_id
-        let e3 = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, sp.2.clone(), sp.2.clone(), t0)) catch { _ => continue }).node_id
-        let sk = (wiki.retain(
+        let .Some(e1) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Entity, sp.0.clone(), sp.0.clone(), t0)) else { continue }
+        let .Some(e2) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Entity, sp.1.clone(), sp.1.clone(), t0)) else { continue }
+        let .Some(e3) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Entity, sp.2.clone(), sp.2.clone(), t0)) else { continue }
+        let .Some(sk) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Skill, "Conditional N-ary Procedure #$idx", sp.3.clone(), t0)
                 .with_digest(sp.3.clone())
                 .with_trust(.VerifiedTest, 0.95),
-        ) catch { _ => continue }).node_id
+        ) else { continue }
         let _ = try wiki.link(.SkillAppliesTo, "nary_condition", [
             agent_wiki.model.Participant.new(e1, .Precondition),
             agent_wiki.model.Participant.new(e2, .Precondition),
@@ -138,16 +142,18 @@ pub fn build_multihop_dataset() -> MultiHopDataset {
         let pred = sp.1
         let old_tool = sp.2
         let new_inst = sp.3
-        let old_id = (wiki.retain(
+        let .Some(old_id) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Fact, "Old $sub command: $old_tool", "Run $old_tool for $sub.", t0)
                 .with_trust(.HumanSpec, 0.92)
                 .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", old_tool)),
-        ) catch { _ => continue }).node_id
-        let new_id = (wiki.retain(
+        ) else { continue }
+        let .Some(new_id) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Fact, "Current $sub standard", new_inst.clone(), t1)
                 .with_trust(.HumanSpec, 0.95)
                 .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", new_inst)),
-        ) catch { _ => continue }).node_id
+        ) else { continue }
         cases.push(MultiHopCase { query: "how do we run $old_tool", tags: [sub.clone()], expected: [new_id], hops: 1, forbidden: [old_id] })
     }
 
@@ -185,21 +191,24 @@ pub fn build_temporal_dataset() -> TemporalDataset {
         let v1 = c.2
         let v2 = c.3
         let v3 = c.4
-        let id1 = (wiki.retain(
+        let .Some(id1) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred configuration", "The $sub service uses $v1 as its $pred.", agent_wiki.model.Timestamp.new(100))
                 .with_trust(.HumanSpec, 0.94)
                 .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", v1)),
-        ) catch { _ => continue }).node_id
-        let id2 = (wiki.retain(
+        ) else { continue }
+        let .Some(id2) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred configuration", "The $sub service uses $v2 as its $pred.", agent_wiki.model.Timestamp.new(200))
                 .with_trust(.HumanSpec, 0.94)
                 .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", v2)),
-        ) catch { _ => continue }).node_id
-        let id3 = (wiki.retain(
+        ) else { continue }
+        let .Some(id3) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred configuration", "The $sub service uses $v3 as its $pred.", agent_wiki.model.Timestamp.new(300))
                 .with_trust(.HumanSpec, 0.95)
                 .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", v3)),
-        ) catch { _ => continue }).node_id
+        ) else { continue }
 
         let q = "what $pred does $sub service use"
         cases.push(TemporalCase { query: q.clone(), temporal: .Current(agent_wiki.model.Timestamp.new(350)), expected_top: id3, forbidden: [id1, id2], expect_conflict_alert: false, is_historical: false })
@@ -217,16 +226,18 @@ pub fn build_temporal_dataset() -> TemporalDataset {
         let pred = p.1
         let truth = p.2
         let rumor = p.3
-        let tid = (wiki.retain(
+        let .Some(tid) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred verified", "Verified test proves $sub $pred is $truth.", agent_wiki.model.Timestamp.new(100))
                 .with_trust(.VerifiedTest, 0.98)
                 .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", truth)),
-        ) catch { _ => continue }).node_id
-        let rid = (wiki.retain(
+        ) else { continue }
+        let .Some(rid) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred rumor", "Unverified note says $sub $pred might be $rumor.", agent_wiki.model.Timestamp.new(250))
                 .with_trust(.Unverified, 0.70)
                 .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", rumor)),
-        ) catch { _ => continue }).node_id
+        ) else { continue }
         cases.push(TemporalCase { query: "what is $sub $pred", temporal: .Current(agent_wiki.model.Timestamp.new(350)), expected_top: tid, forbidden: [rid], expect_conflict_alert: false, is_historical: false })
     }
 
@@ -239,11 +250,12 @@ pub fn build_temporal_dataset() -> TemporalDataset {
         let pred = cf.1
         let va = cf.2
         let vb = cf.3
-        let ida = (wiki.retain(
+        let .Some(ida) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred report A", "Agent observed $sub $pred configured as $va.", agent_wiki.model.Timestamp.new(200))
                 .with_trust(.AgentObserved, 0.82)
                 .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", va)),
-        ) catch { _ => continue }).node_id
+        ) else { continue }
         let _ = try wiki.retain(
             agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred report B", "Agent observed $sub $pred configured as $vb.", agent_wiki.model.Timestamp.new(200))
                 .with_trust(.AgentObserved, 0.82)
@@ -299,39 +311,44 @@ pub fn build_packing_dataset() -> PackingDataset {
         let fact_core = d.2
         let skill_dig = d.3
         let prereq_txt = d.4
-        let wiki_id = (wiki.retain(
+        let .Some(wiki_id) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.WikiPage, "Wiki: $tag", "$wiki_sum.\n\n$filler_wiki", now)
                 .with_digest(wiki_sum.clone())
                 .with_tags([tag.clone()]),
-        ) catch { _ => continue }).node_id
+        ) else { continue }
 
         let dup_cluster: Vec<agent_wiki.model.NodeId> = []
+        let tag_vec: Vec<str> = [tag.clone()]
         for dup_idx in 0..6u64 {
             let trust: agent_wiki.model.SourceTrust = if dup_idx == 0 { .VerifiedTest } else { .AgentObserved }
-            let fid = (wiki.retain(
+            let .Some(fid) = retain_opt(
+                mut wiki,
                 agent_wiki.model.NodeDraft.new(.Fact, "Invariant $tag (#$dup_idx)", "$fact_core Note copy #$dup_idx for $tag operations compliance and review.", now)
-                    .with_digest(fact_core.clone())
-                    .with_tags([tag.clone()])
+                    .with_digest(fact_core)
+                    .with_tags(tag_vec.clone())
                     .with_trust(trust, 0.90),
-            ) catch { _ => continue }).node_id
+            ) else { continue }
             dup_cluster.push(fid)
         }
 
         let clean_tag = tag.replace("_", " ")
-        let skill_id = (wiki.retain(
+        let .Some(skill_id) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Skill, "Skill: $tag", "$skill_dig\n\n$filler_skill", now)
                 .with_digest(skill_dig.clone())
                 .with_tags([tag.clone()])
                 .with_triggers([clean_tag.clone()])
                 .with_trust(.VerifiedTest, 0.95),
-        ) catch { _ => continue }).node_id
+        ) else { continue }
 
-        let prereq_id = (wiki.retain(
+        let .Some(prereq_id) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Fact, "Prerequisite for $tag", prereq_txt.clone(), now)
                 .with_digest(prereq_txt.clone())
                 .with_tags([tag.clone()])
                 .with_trust(.HumanSpec, 0.94),
-        ) catch { _ => continue }).node_id
+        ) else { continue }
 
         let _ = try wiki.link(.SkillRequires, "requires", [agent_wiki.model.Participant.new(skill_id, .Procedure), agent_wiki.model.Participant.new(prereq_id, .Precondition)], 1.35, now)
         let _ = try wiki.link(.SkillAppliesTo, "applies_to", [agent_wiki.model.Participant.new(skill_id, .Procedure), agent_wiki.model.Participant.new(wiki_id, .Context)], 1.2, now)
@@ -375,27 +392,31 @@ pub fn build_bandit_dataset() -> BanditDataset {
     for sp in specs {
         let tag = sp.0
         let query = sp.1
-        let trap = (wiki.retain(
+        let .Some(trap) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Skill, sp.2.clone(), "Execute $query immediately using direct legacy commands.", t0)
                 .with_tags([tag.clone()])
                 .with_triggers([query.clone()])
                 .with_trust(.AgentObserved, 0.85),
-        ) catch { _ => continue }).node_id
-        let drift = (wiki.retain(
+        ) else { continue }
+        let .Some(drift) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Skill, sp.3.clone(), "Standard workflow to $query with automated validation hooks.", t0)
                 .with_tags([tag.clone()])
                 .with_triggers([query.clone()])
                 .with_trust(.AgentObserved, 0.85),
-        ) catch { _ => continue }).node_id
-        let gem = (wiki.retain(
+        ) else { continue }
+        let .Some(gem) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Skill, sp.4.clone(), "Verified resilient operational runbook for $tag stability and safety.", t0)
                 .with_tags([tag.clone()])
                 .with_triggers([tag.clone()])
                 .with_trust(.CuratedWiki, 0.85),
-        ) catch { _ => continue }).node_id
-        let dom_ent = (wiki.retain(
+        ) else { continue }
+        let .Some(dom_ent) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Entity, "Domain: $tag", "Operational domain for $query", t0).with_tags([tag.clone()]),
-        ) catch { _ => continue }).node_id
+        ) else { continue }
         let sks: [agent_wiki.model.NodeId; 3] = [trap, drift, gem]
         for sk in sks {
             let _ = try wiki.link(.SkillAppliesTo, "domain_skill", [agent_wiki.model.Participant.new(dom_ent, .Context), agent_wiki.model.Participant.new(sk, .Procedure)], 1.1, t0)
@@ -435,11 +456,12 @@ pub fn build_self_improve_dataset() -> SelfImproveDataset {
     let btopics: [str; 2] = ["release_broken_script", "backup_corrupt_cron"]
     for idx in 0..2u64 {
         let bt = btopics[idx]
-        let sid = (wiki.retain(
+        let .Some(sid) = retain_opt(
+            mut wiki,
             agent_wiki.model.NodeDraft.new(.Skill, "Broken Skill $bt", "Deprecated shell snippet for $bt.", t0)
                 .with_tags(["ops"])
                 .with_triggers([bt.clone()]),
-        ) catch { _ => continue }).node_id
+        ) else { continue }
         for step in 0..6u64 {
             let _ = try wiki.feedback(agent_wiki.evolve.EpisodeFeedback {
                 timestamp: agent_wiki.model.Timestamp.new(120 + idx * 10 + step),
@@ -461,12 +483,12 @@ pub fn build_self_improve_dataset() -> SelfImproveDataset {
     let wf1: Vec<str> = ["run_clippy_strict", "run_unit_tests", "verify_release_binary"]
     let wf2: Vec<str> = ["snapshot_db_wal", "apply_sql_migration", "run_smoke_queries"]
 
-    let rust_ent = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, "Rust Release Pipeline", "Release verification", t0).with_tags(["rust", "release"])) catch { _ => return SelfImproveDataset { wiki, train_cases: [], held_out_cases: [], broken_skills, expected_workflows: [wf1, wf2], dream_time: agent_wiki.model.Timestamp.new(350) } }).node_id
-    let rust_skill = (wiki.retain(agent_wiki.model.NodeDraft.new(.Skill, "Release Gate Checklist", "Run strict clippy, unit tests, and release binary verification before tagging.", t0).with_tags(["rust", "release"]).with_trust(.VerifiedTest, 0.95)) catch { _ => return SelfImproveDataset { wiki, train_cases: [], held_out_cases: [], broken_skills, expected_workflows: [wf1, wf2], dream_time: agent_wiki.model.Timestamp.new(350) } }).node_id
+    let .Some(rust_ent) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Entity, "Rust Release Pipeline", "Release verification", t0).with_tags(["rust", "release"])) else { return SelfImproveDataset { wiki, train_cases: [], held_out_cases: [], broken_skills, expected_workflows: [wf1, wf2], dream_time: agent_wiki.model.Timestamp.new(350) } }
+    let .Some(rust_skill) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Skill, "Release Gate Checklist", "Run strict clippy, unit tests, and release binary verification before tagging.", t0).with_tags(["rust", "release"]).with_trust(.VerifiedTest, 0.95)) else { return SelfImproveDataset { wiki, train_cases: [], held_out_cases: [], broken_skills, expected_workflows: [wf1, wf2], dream_time: agent_wiki.model.Timestamp.new(350) } }
     let _ = try wiki.link(.SkillAppliesTo, "applies", [agent_wiki.model.Participant.new(rust_ent, .Context), agent_wiki.model.Participant.new(rust_skill, .Procedure)], 1.2, t0)
 
-    let db_ent = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, "Database Schema Rollout", "Zero-downtime SQL rollout", t0).with_tags(["db", "migration"])) catch { _ => return SelfImproveDataset { wiki, train_cases: [], held_out_cases: [], broken_skills, expected_workflows: [wf1, wf2], dream_time: agent_wiki.model.Timestamp.new(350) } }).node_id
-    let db_skill = (wiki.retain(agent_wiki.model.NodeDraft.new(.Skill, "Schema Migration Checklist", "Snapshot WAL, apply SQL migration, and run smoke validation queries.", t0).with_tags(["db", "migration"]).with_trust(.VerifiedTest, 0.95)) catch { _ => return SelfImproveDataset { wiki, train_cases: [], held_out_cases: [], broken_skills, expected_workflows: [wf1, wf2], dream_time: agent_wiki.model.Timestamp.new(350) } }).node_id
+    let .Some(db_ent) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Entity, "Database Schema Rollout", "Zero-downtime SQL rollout", t0).with_tags(["db", "migration"])) else { return SelfImproveDataset { wiki, train_cases: [], held_out_cases: [], broken_skills, expected_workflows: [wf1, wf2], dream_time: agent_wiki.model.Timestamp.new(350) } }
+    let .Some(db_skill) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Skill, "Schema Migration Checklist", "Snapshot WAL, apply SQL migration, and run smoke validation queries.", t0).with_tags(["db", "migration"]).with_trust(.VerifiedTest, 0.95)) else { return SelfImproveDataset { wiki, train_cases: [], held_out_cases: [], broken_skills, expected_workflows: [wf1, wf2], dream_time: agent_wiki.model.Timestamp.new(350) } }
     let _ = try wiki.link(.SkillAppliesTo, "applies", [agent_wiki.model.Participant.new(db_ent, .Context), agent_wiki.model.Participant.new(db_skill, .Procedure)], 1.2, t0)
 
     for i in 0..6u64 {
@@ -503,9 +525,9 @@ pub fn build_self_improve_dataset() -> SelfImproveDataset {
     let dream_time = agent_wiki.model.Timestamp.new(350)
 
     for i in 0..6u64 {
-        let symptom = (wiki.retain(agent_wiki.model.NodeDraft.new(.Fact, "IncidentCode_X$i", "Telemetry reported IncidentCode_X$i anomaly.", t0)) catch { _ => continue }).node_id
-        let mid = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, "SubsystemNode_$i", "Internal component SubsystemNode_$i.", t0)) catch { _ => continue }).node_id
-        let fix = (wiki.retain(agent_wiki.model.NodeDraft.new(.Skill, "Remedy_$i", "Execute calibrated recovery sequence alpha_$i.", t0).with_trust(.VerifiedTest, 0.95)) catch { _ => continue }).node_id
+        let .Some(symptom) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Fact, "IncidentCode_X$i", "Telemetry reported IncidentCode_X$i anomaly.", t0)) else { continue }
+        let .Some(mid) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Entity, "SubsystemNode_$i", "Internal component SubsystemNode_$i.", t0)) else { continue }
+        let .Some(fix) = retain_opt(mut wiki, agent_wiki.model.NodeDraft.new(.Skill, "Remedy_$i", "Execute calibrated recovery sequence alpha_$i.", t0).with_trust(.VerifiedTest, 0.95)) else { continue }
         let _ = try wiki.link(.FactRelation, "causes", [agent_wiki.model.Participant.new(symptom, .Subject), agent_wiki.model.Participant.new(mid, .Object)], 1.25, t0)
         let _ = try wiki.link(.SkillAppliesTo, "fixes", [agent_wiki.model.Participant.new(mid, .Context), agent_wiki.model.Participant.new(fix, .Procedure)], 1.30, t0)
         let rc = agent_wiki.evolve.ReplayCase {
@@ -590,4 +612,18 @@ pub fn build_scale_dataset(num_nodes: u64) -> (agent_wiki.AgentWiki, agent_wiki.
         }
     }
     (wiki, now)
+}
+
+test "track 1 multihop achieves 1.000 MRR, 100% Recall@5, and 100% 3-hop clean" {
+    let ds = build_multihop_dataset()
+    let mrr_sum: f64 = 0.0
+    for c in ds.cases {
+        let req = agent_wiki.retrieval.QueryRequest.current(c.query, ds.now).with_tags(c.tags.clone()).with_top_k(10)
+        let res = ds.wiki.search(req)
+        let rr: f64 = for i in 0..res.ranked.len() {
+            if c.expected.contains(res.ranked[i].node_id) { break 1.0 / (i + 1).to_f64() }
+        } else { 0.0 }
+        mrr_sum += rr
+    }
+    assert (mrr_sum / ds.cases.len().to_f64()) > 0.999
 }

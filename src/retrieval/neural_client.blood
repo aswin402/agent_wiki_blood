@@ -100,7 +100,194 @@ pub fn julia1_rerank_candidates(
     out
 }
 
-test "7 llama.cpp asymmetric presets, batched JSON wire, MRL+RaBitQ >21x RAM cut, and Julia-1 rerank" {
+priv fn parse_f32_array_cursor(mut arr_cur: std.json.Cursor) -> Vec<f32> fails { std.json.Bad } {
+    let out: Vec<f32> = []
+    loop () {
+        let .Some(el) = arr_cur.next_elem()? else { break }
+        if el.kind()? == .Array {
+            // llama.cpp token-level `[[f32, ...]]`: unwrap first pooled vector cleanly!
+            let inner = el
+            loop () {
+                let .Some(nel) = inner.next_elem()? else { break }
+                out.push(nel.as_f64()?.to_f32())
+            }
+            break
+        }
+        out.push(el.as_f64()?.to_f32())
+    }
+    out
+}
+
+/// Parses `llama.cpp` `/embedding` and OpenAI `/v1/embeddings` JSON responses into `Vec<Vec<f32>>`!
+/// Handles:
+/// - Batched llama.cpp array: `[{"index":0,"embedding":[...]}, ...]`
+/// - Single llama.cpp object: `{"embedding":[...]}` (or `{"embedding":[[...]]}`)
+/// - OpenAI-compatible object: `{"data":[{"embedding":[...]}, ...]}`
+pub fn parse_llamacpp_embedding_response(json_body: str) -> Vec<Vec<f32>> fails { agent_wiki.WikiError } {
+    let raw: [u8] = json_body.trim()
+    if raw.is_empty() {
+        fail agent_wiki.WikiError.Parse("empty llama.cpp embedding response")
+    }
+    let cur = std.json.Cursor.new(raw)
+    let root_kind = cur.kind() catch { e => fail agent_wiki.WikiError.Parse(std.text.show(e)) }
+    let results: Vec<Vec<f32>> = []
+
+    if root_kind == .Array {
+        let arr = cur
+        loop () {
+            let elem_opt = arr.next_elem() catch { e => fail agent_wiki.WikiError.Parse(std.text.show(e)) }
+            let .Some(el) = elem_opt else { break }
+            let ek = el.kind() catch { e => fail agent_wiki.WikiError.Parse(std.text.show(e)) }
+            if ek == .Object {
+                let emb_opt = el.get_field("embedding") catch { e => fail agent_wiki.WikiError.Parse(std.text.show(e)) }
+                if emb_opt is .Some(ec_in) {
+                    let ec = ec_in
+                    let v = parse_f32_array_cursor(mut ec) catch { e => fail agent_wiki.WikiError.Parse(std.text.show(e)) }
+                    results.push(move v)
+                }
+            } else if ek == .Array {
+                let ec = el
+                let v = parse_f32_array_cursor(mut ec) catch { e => fail agent_wiki.WikiError.Parse(std.text.show(e)) }
+                results.push(move v)
+            }
+        }
+        return results
+    }
+
+    if root_kind == .Object {
+        let data_opt = cur.get_field("data") catch { std.json.Bad { .. } => .None }
+        if data_opt is .Some(dc_in) {
+            let dc = dc_in
+            loop () {
+                let elem_opt = dc.next_elem() catch { e => fail agent_wiki.WikiError.Parse(std.text.show(e)) }
+                let .Some(el) = elem_opt else { break }
+                let emb_opt = el.get_field("embedding") catch { std.json.Bad { .. } => .None }
+                if emb_opt is .Some(ec_in) {
+                    let ec = ec_in
+                    let v = parse_f32_array_cursor(mut ec) catch { e => fail agent_wiki.WikiError.Parse(std.text.show(e)) }
+                    results.push(move v)
+                }
+            }
+            return results
+        }
+        let emb_opt = cur.get_field("embedding") catch { std.json.Bad { .. } => .None }
+        if emb_opt is .Some(ec_in) {
+            let ec = ec_in
+            let v = parse_f32_array_cursor(mut ec) catch { e => fail agent_wiki.WikiError.Parse(std.text.show(e)) }
+            results.push(move v)
+            return results
+        }
+    }
+
+    fail agent_wiki.WikiError.Parse("unrecognized llama.cpp embedding JSON payload")
+}
+
+/// Dials a live `llama-server` `/embedding` endpoint over HTTP/1.1 TCP, sends an asymmetric
+/// batched JSON request, and returns L2-normalized MRL float vectors (`target_dim == 0` keeps full dim)!
+pub fn call_llamacpp_embed_batch(
+    host: str,
+    port: u16,
+    preset: EmbeddingPreset,
+    texts: Vec<str>,
+    is_query: bool,
+    mrl_dim: u64,
+) -> Vec<Vec<f32>> needs { std.sys.Net } fails { agent_wiki.WikiError } {
+    let url = "http://$host:$port/embedding"
+    if !agent_wiki.io.is_safe_sidecar_url(url) {
+        fail agent_wiki.WikiError.InvalidInput("blocked unsafe sidecar URL: $url")
+    }
+    let addr = if host == "localhost" || host == "127.0.0.1" {
+        std.sys.SocketAddr.localhost(port)
+    } else {
+        std.sys.SocketAddr.parse_ip(host, port) catch {
+            e => fail agent_wiki.WikiError.InvalidInput("invalid sidecar host $host: ${std.text.show(e)}")
+        }
+    }
+    let body = encode_llamacpp_batch_embedding_request(preset, texts, is_query)
+    let http_req = "POST /embedding HTTP/1.1\r\nHost: $host:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 2, nsec: 0 })) catch {
+        e => fail agent_wiki.WikiError.Io("llama.cpp connect $host:$port failed: ${std.text.show(e)}")
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+
+    let req_bytes: [u8] = http_req
+    std.sys.Net.send(fd, req_bytes) catch {
+        e => fail agent_wiki.WikiError.Io("llama.cpp send failed: ${std.text.show(e)}")
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    loop () {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 8192) catch {
+            e => fail agent_wiki.WikiError.Io("llama.cpp recv failed: ${std.text.show(e)}")
+        }
+        if n == 0 { break }
+    }
+    let raw_resp = rx.to_str() catch {
+        e => fail agent_wiki.WikiError.Parse("non-utf8 llama.cpp HTTP response: ${std.text.show(e)}")
+    }
+    let sep_len: u64 = 4
+    let split_pos = raw_resp.find("\r\n\r\n") catch {
+        NotFound { .. } => {
+            sep_len = 2
+            raw_resp.find("\n\n") catch {
+                NotFound { .. } => fail agent_wiki.WikiError.Parse("malformed HTTP response from llama.cpp")
+            }
+        }
+    }
+    let head_v: view str = raw_resp[0..split_pos]
+    let head = std.text.Builder.from_str(head_v).finish()
+    if !head.contains(" 200 ") {
+        fail agent_wiki.WikiError.Io("llama.cpp returned non-200 HTTP status")
+    }
+    let body_v: view str = raw_resp[(split_pos + sep_len)..raw_resp.len()]
+    let parsed = parse_llamacpp_embedding_response(std.text.Builder.from_str(body_v).finish())?
+    if mrl_dim == 0 { return parsed }
+    let truncated: Vec<Vec<f32>> = Vec.with_capacity(parsed.len())
+    for vec in parsed {
+        truncated.push(mrl_truncate_and_normalize(vec.view_of(), mrl_dim))
+    }
+    truncated
+}
+
+/// Deterministic offline local embedding projection fallback when `llama-server` is unavailable.
+pub fn local_hash_embed_fallback(text: str, dim: u64) -> Vec<f32> {
+    let d = if dim == 0 { 128 } else { dim }
+    let out: Vec<f32> = Vec.filled(d, 0.0)
+    let toks = tokenize(text)
+    for t in toks {
+        let tb: [u8] = t
+        let h = fnv1a_64_bytes(tb)
+        let idx = h % d
+        let sign: f32 = if ((h >> 16) & 1) == 0 { 1.0 } else { -1.0 }
+        out[idx] = out[idx] + sign
+    }
+    mrl_truncate_and_normalize(out.view_of(), d)
+}
+
+/// Calls live `llama.cpp` sidecar and gracefully falls back to deterministic local embeddings if offline.
+/// Returns `(vectors, used_live_sidecar)`.
+pub fn embed_batch_with_fallback(
+    host: str,
+    port: u16,
+    preset: EmbeddingPreset,
+    texts: Vec<str>,
+    is_query: bool,
+    mrl_dim: u64,
+) -> (Vec<Vec<f32>>, bool) needs { std.sys.Net } {
+    if (try call_llamacpp_embed_batch(host, port, preset, texts.clone(), is_query, mrl_dim)) is .Ok(vecs) {
+        if vecs.len() == texts.len() {
+            return (vecs, true)
+        }
+    }
+    let dim = if mrl_dim == 0 { preset.profile().mrl_dim } else { mrl_dim }
+    let fb: Vec<Vec<f32>> = Vec.with_capacity(texts.len())
+    for t in texts {
+        fb.push(local_hash_embed_fallback(t, dim))
+    }
+    (fb, false)
+}
+
+test "7 llama.cpp asymmetric presets, batched JSON wire, MRL+RaBitQ >21x RAM cut, live TCP sidecar, and offline fallback" {
     assert all_embedding_presets().len() == 7
     let req = encode_llamacpp_batch_embedding_request(.NomicEmbedV15, ["doc1", "doc2", "doc3", "doc4", "doc5", "doc6", "doc7", "doc8"], false)
     assert req.contains("search_document: doc1") && req.contains("search_document: doc8")
@@ -114,4 +301,29 @@ test "7 llama.cpp asymmetric presets, batched JSON wire, MRL+RaBitQ >21x RAM cut
     let fp32_bytes: f64 = 1024.0 * 4.0
     let ratio = fp32_bytes / std.f64.max(rq.payload_bytes().to_f64(), 1.0)
     assert ratio > 21.0
+
+    // Real live TCP loopback mock llama-server /embedding batch round-trip!
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8, v6_only: .None }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), opts)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let mock_srv = fork {
+                if (try std.sys.Net.accept(listener)) is .Ok(client) {
+                    defer { std.sys.Net.close_quiet(move client) }
+                    let rx = std.bytes.Bytes.with_capacity(1024)
+                    let _ = agent_wiki.io.read_http_request_from_fd(client, mut rx)
+                    let resp_body = "[{\"index\":0,\"embedding\":[0.6,0.8,0.0,0.0]},{\"index\":1,\"embedding\":[0.0,0.0,0.6,0.8]}]"
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${resp_body.len()}\r\nConnection: close\r\n\r\n$resp_body"
+                    let rb: [u8] = resp
+                    let _ = try std.sys.Net.send(client, rb)
+                }
+            }
+            let (vecs, live) = embed_batch_with_fallback("127.0.0.1", port, .NomicEmbedV15, ["wal sync", "raft quorum"], true, 4)
+            assert live && vecs.len() == 2 && vecs[0].len() == 4 && vecs[0][0] > 0.55 && vecs[1][3] > 0.75
+            std.tasks.Task.join_ok(move mock_srv)
+        }
+    }
 }

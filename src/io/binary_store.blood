@@ -361,15 +361,35 @@ pub fn save_binary_snapshot(
     info
 }
 
-/// Loads and SHA-256 verifies an `AWBN` v2 binary file from `path`.
+/// Zero-copy `mmap` loader: maps `path` directly from the OS page cache (`std.sys.Fs.mmap_ro_os`),
+/// verifies hardware SHA-256 and decodes directly from the mapped slice without allocating a raw file copy!
+pub fn load_binary_snapshot_mmap(
+    path: str,
+) -> (agent_wiki.graph.HypergraphStore, BinarySnapshotInfo) needs { std.sys.Fs } fails { agent_wiki.WikiError } {
+    let rm = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        e => fail agent_wiki.WikiError.Io(std.text.show(e))
+    }
+    defer { let _ = try std.ReadMap.close(move rm) }
+    decode_binary_snapshot(rm.view_of())?
+}
+
+/// Loads and SHA-256 verifies an `AWBN` v2 binary file from `path` (automatically selects
+/// zero-copy `mmap_ro_os` for files >=64 KB, and fast buffered `Fs.read` for tiny files).
 pub fn load_binary_snapshot(path: str) -> (agent_wiki.graph.HypergraphStore, BinarySnapshotInfo) needs { std.sys.Fs } fails { agent_wiki.WikiError } {
+    let use_mmap = if (try std.sys.Fs.stat(path)) is .Ok(st) { st.len >= 65536 } else { false }
+    if use_mmap {
+        if (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))) is .Ok(rm) {
+            defer { let _ = try std.ReadMap.close(move rm) }
+            return decode_binary_snapshot(rm.view_of())?
+        }
+    }
     let raw = std.sys.Fs.read(path) catch {
         e => fail agent_wiki.WikiError.Io(std.text.show(e))
     }
     decode_binary_snapshot(raw.view_of())?
 }
 
-test "awbin v2 roundtrip preserves hypergraph and rejects 1-byte tampering via sha256" {
+test "awbin v2 roundtrip preserves hypergraph, supports zero-copy mmap load, and rejects 1-byte tampering via sha256" {
     let s = agent_wiki.graph.HypergraphStore.new()
     let t0 = agent_wiki.model.Timestamp.new(100)
     let a = s.insert_raw_node(agent_wiki.model.NodeDraft.new(.WikiPage, "WAL Spec", "Write-ahead log durability rules", t0).with_tags(["storage"]))
@@ -380,6 +400,15 @@ test "awbin v2 roundtrip preserves hypergraph and rejects 1-byte tampering via s
     assert info.nodes_count == 2 && info.edges_count == 1
     let (s2, info2) = decode_binary_snapshot(bytes.view_of())?
     assert s2.node_count() == 2 && s2.edge_count() == 1 && info2.sha256_hex == info.sha256_hex
+
+    // Verify true zero-copy OS mmap_ro_os round-trip!
+    provide { std.sys.Host } {
+        let tmp_p = "/tmp/agent_wiki_blood_mmap_unit.awbin"
+        let saved = save_binary_snapshot(s, tmp_p)?
+        let (s3, info3) = load_binary_snapshot_mmap(tmp_p)?
+        assert s3.node_count() == 2 && s3.edge_count() == 1 && info3.sha256_hex == saved.sha256_hex
+        let _ = try std.sys.Fs.remove(tmp_p)
+    }
 
     // Flip 1 bit -> SHA-256 MUST reject!
     let corrupt = std.bytes.Bytes.into_vec(move bytes)

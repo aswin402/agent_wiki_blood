@@ -131,7 +131,6 @@ pub fn MemCube.mount_into(
 pub fn validate_dox_contract_inheritance(parent_rules: Vec<str>, child_rules: Vec<str>) -> (bool, Vec<str>) {
     let violations: Vec<str> = []
     for pr in parent_rules {
-        let p_low = std.text.ascii_lower_str(pr)
         let p_pol = agent_wiki.retrieval.analyze_text_polarity(pr)
         if p_pol.has_negation || p_pol.has_normative {
             let p_toks = agent_wiki.retrieval.tokenize(pr)

@@ -476,14 +476,27 @@ priv fn LexicalIndex.rebuild_term_blocks(mut idx: LexicalIndex, tid: u64, n_docs
 }
 
 priv fn LexicalIndex.resize_scratch(mut idx: LexicalIndex, n: u64) {
-    while idx.scratch_bm25.len() < n { idx.scratch_bm25.push(0.0) }
-    while idx.scratch_term_hits.len() < n { idx.scratch_term_hits.push(0) }
-    while idx.scratch_tri.len() < n { idx.scratch_tri.push(0.0) }
-    while idx.scratch_trig.len() < n { idx.scratch_trig.push(0.0) }
-    while idx.scratch_trig_hits.len() < n { idx.scratch_trig_hits.push(0) }
-    while idx.scratch_dense.len() < n { idx.scratch_dense.push(0.0) }
-    while idx.scratch_rrf.len() < n { idx.scratch_rrf.push(0.0) }
-    while idx.scratch_touched.len() < n { idx.scratch_touched.push(false) }
+    if idx.scratch_bm25.len() < n {
+        let extra = n - idx.scratch_bm25.len()
+        idx.scratch_bm25.reserve(extra)
+        idx.scratch_term_hits.reserve(extra)
+        idx.scratch_tri.reserve(extra)
+        idx.scratch_trig.reserve(extra)
+        idx.scratch_trig_hits.reserve(extra)
+        idx.scratch_dense.reserve(extra)
+        idx.scratch_rrf.reserve(extra)
+        idx.scratch_touched.reserve(extra)
+        for _ in 0..extra {
+            idx.scratch_bm25.push(0.0)
+            idx.scratch_term_hits.push(0)
+            idx.scratch_tri.push(0.0)
+            idx.scratch_trig.push(0.0)
+            idx.scratch_trig_hits.push(0)
+            idx.scratch_dense.push(0.0)
+            idx.scratch_rrf.push(0.0)
+            idx.scratch_touched.push(false)
+        }
+    }
     idx.scratch_bm25.truncate(n)
     idx.scratch_term_hits.truncate(n)
     idx.scratch_tri.truncate(n)

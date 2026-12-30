@@ -78,6 +78,14 @@ pub fn AgentWiki.dream(
     agent_wiki.evolve.run_dream_cycle(mut w.store, now, cfg)
 }
 
+pub fn AgentWiki.dream_parallel(
+    mut w: AgentWiki,
+    now: agent_wiki.model.Timestamp,
+    cfg: agent_wiki.evolve.DreamConfig,
+) -> agent_wiki.evolve.DreamReport needs { std.tasks.Tasks } {
+    agent_wiki.evolve.run_dream_cycle_parallel(mut w.store, now, cfg)
+}
+
 pub fn AgentWiki.promote_candidates(
     mut w: AgentWiki,
     held_out: Vec<agent_wiki.evolve.ReplayCase>,
@@ -107,4 +115,12 @@ pub fn AgentWiki.sync_dir(
     now: agent_wiki.model.Timestamp,
 ) -> agent_wiki.ingest.SyncReport needs { std.sys.Fs } fails { WikiError } {
     agent_wiki.ingest.sync_directory(mut w.store, mut w.manifest, root, now)?
+}
+
+pub fn AgentWiki.sync_dir_parallel(
+    mut w: AgentWiki,
+    root: str,
+    now: agent_wiki.model.Timestamp,
+) -> agent_wiki.ingest.SyncReport needs { std.sys.Fs, std.tasks.Tasks } fails { WikiError } {
+    agent_wiki.ingest.sync_directory_parallel(mut w.store, mut w.manifest, root, now)?
 }

@@ -319,7 +319,6 @@ pub fn Rabitq4BitHnswIndex.upsert(mut idx: Rabitq4BitHnswIndex, node_id: agent_w
         }
         if !cands.is_empty() { curr = cands[0].slot.to_u64() }
         let m_lim = if l == 0 { idx.cfg.m_max0 } else { idx.cfg.m }
-        let lim = if cands.len() > m_lim { m_lim } else { cands.len() }
         if l == 0 {
             let chosen = idx.select_rq_heuristic(cands, m_lim)
             let base_s = slot * idx.stride0
@@ -731,13 +730,166 @@ pub fn Rabitq4BitHnswIndex.save_rq4(idx: Rabitq4BitHnswIndex, path: str) -> u64 
     b.len()
 }
 
-/// Loads `.rq4` v3 binary cache directly into flat slabs with minimal allocations (`@overflow(wrap)` tight reader)!
+/// Lock-free read-only AVX-512 VNNI Layer-0 beam search (safe to invoke concurrently across OS threads!).
 @overflow(wrap)
-pub fn Rabitq4BitHnswIndex.load_rq4(path: str) -> Rabitq4BitHnswIndex needs { std.sys.Fs } fails { agent_wiki.WikiError } {
-    let raw = std.sys.Fs.read(path) catch {
-        e => fail agent_wiki.WikiError.Io(std.text.show(e))
+priv fn Rabitq4BitHnswIndex.search_layer0_vnni_ro(
+    idx: Rabitq4BitHnswIndex,
+    q_i8: [i8],
+    q_scale: f32,
+    q_sum: f32,
+    entry: u64,
+    ef: u64,
+) -> Vec<MaxSlot> {
+    let n = idx.node_ids.len()
+    let visited: Vec<u8> = Vec.filled(n, 0)
+    let cands: std.BinaryHeap<MaxSlot> = std.BinaryHeap.with_capacity(ef + 16)
+    let res: std.BinaryHeap<MinSlot> = std.BinaryHeap.with_capacity(ef + 4)
+
+    let cb = idx.code_bytes_per_vec
+    let codes = idx.codes_slab.view_of()
+    let mins = idx.mins.view_of()
+    let scales = idx.scales.view_of()
+    let l0 = idx.layer0.view_of()
+    let stride0 = idx.stride0
+    let is_128 = cb == 64
+
+    let q_lo: simd<i8, 64> = if is_128 { std.simd.i8x64.load_slice(q_i8, 0) } else { std.simd.i8x64.splat(0) }
+    let q_hi: simd<i8, 64> = if is_128 { std.simd.i8x64.load_slice(q_i8, 64) } else { std.simd.i8x64.splat(0) }
+    let mask0f: simd<u8, 64> = std.simd.u8x64.splat(0x0F)
+    let shift4: simd<u8, 64> = std.simd.u8x64.splat(4)
+    let zero16: simd<i32, 16> = std.simd.i32x16.splat(0)
+
+    visited[entry] = 1
+    let es: f32 = if is_128 {
+        let p = std.simd.u8x64.load_slice(codes, entry * 64)
+        let a = std.simd.u8x64.usdot(zero16, p & mask0f, q_lo)
+        let b = std.simd.u8x64.usdot(a, p >> shift4, q_hi)
+        mins[entry] * q_sum + scales[entry] * q_scale * std.simd.i32x16.reduce_add(b).to_f32()
+    } else {
+        rabitq_vnni_dot_generic(q_i8, q_scale, q_sum, codes, entry * cb, cb, mins[entry], scales[entry])
     }
-    let buf = raw.view_of()
+    cands.push(MaxSlot { sim: es, slot: entry.to_u32() })
+    res.push(MinSlot { sim: es, slot: entry.to_u32() })
+    let worst = es
+
+    while cands.pop() is .Some(top) {
+        if res.len() >= ef && top.sim < worst { break }
+        let base = top.slot.to_u64() * stride0
+        let deg = l0[base].to_u64()
+        for ni in 1..=deg {
+            let nb32 = l0[base + ni]
+            let nb = nb32.to_u64()
+            if visited[nb] != 0 { continue }
+            visited[nb] = 1
+            let sim: f32 = if is_128 {
+                let p = std.simd.u8x64.load_slice(codes, nb * 64)
+                let a = std.simd.u8x64.usdot(zero16, p & mask0f, q_lo)
+                let b = std.simd.u8x64.usdot(a, p >> shift4, q_hi)
+                mins[nb] * q_sum + scales[nb] * q_scale * std.simd.i32x16.reduce_add(b).to_f32()
+            } else {
+                rabitq_vnni_dot_generic(q_i8, q_scale, q_sum, codes, nb * cb, cb, mins[nb], scales[nb])
+            }
+            if res.len() < ef {
+                cands.push(MaxSlot { sim, slot: nb32 })
+                res.push(MinSlot { sim, slot: nb32 })
+                if res.peek_view() is .Some(w) { worst = w.sim }
+            } else if sim > worst {
+                cands.push(MaxSlot { sim, slot: nb32 })
+                let _ = res.replace_top(MinSlot { sim, slot: nb32 })
+                if res.peek_view() is .Some(w) { worst = w.sim }
+            }
+        }
+    }
+
+    let out: Vec<MaxSlot> = Vec.with_capacity(res.len())
+    while res.pop() is .Some(r) { out.push(MaxSlot { sim: r.sim, slot: r.slot }) }
+    let lo: u64 = 0
+    let hi = out.len()
+    while lo + 1 < hi {
+        hi -= 1
+        let tmp = out[lo]
+        out[lo] = out[hi]
+        out[hi] = tmp
+        lo += 1
+    }
+    out
+}
+
+/// Lock-free read-only AVX-512 VNNI RaBitQ-4bit ANN search (safe across concurrent OS threads!).
+pub fn Rabitq4BitHnswIndex.search_ro(
+    idx: Rabitq4BitHnswIndex,
+    query: [f32],
+    top_k: u64,
+    ef_override: Option<u64>,
+) -> Vec<(agent_wiki.model.NodeId, f32)> {
+    let .Some(ep32) = idx.entry_point else { return [] }
+    if idx.active_count == 0 || query.len() != idx.dim || top_k == 0 { return [] }
+
+    let q_unit: Vec<f32> = Vec.with_capacity(idx.dim)
+    let q_rot: Vec<f32> = Vec.with_capacity(idx.padded_dim)
+    let q_i8: Vec<i8> = Vec.with_capacity(idx.padded_dim)
+    l2_normalize_into(query, mut q_unit)
+    wht_orthogonal_rotate_into(q_unit.view_of(), idx.wht_signs.view_of(), idx.padded_dim, mut q_rot)
+    let (q_scale, q_sum) = quantize_rot_query(q_rot.view_of(), idx.padded_dim, mut q_i8)
+    let q_i8_v = q_i8.view_of()
+
+    let cb = idx.code_bytes_per_vec
+    let codes = idx.codes_slab.view_of()
+    let curr = ep32.to_u64()
+    let curr_sim = rabitq_vnni_dot_generic(q_i8_v, q_scale, q_sum, codes, curr * cb, cb, idx.mins[curr], idx.scales[curr])
+    if idx.max_layer > 0 {
+        let l = idx.max_layer
+        while l > 0 {
+            loop () {
+                let improved = false
+                if l <= idx.upper_neighbors[curr].len() {
+                    let nbs = idx.upper_neighbors[curr][l - 1].view_of()
+                    for ni in 0..nbs.len() {
+                        let nb = nbs[ni].to_u64()
+                        let s = rabitq_vnni_dot_generic(q_i8_v, q_scale, q_sum, codes, nb * cb, cb, idx.mins[nb], idx.scales[nb])
+                        if s > curr_sim { curr_sim = s; curr = nb; improved = true }
+                    }
+                }
+                if !improved { break }
+            }
+            l -= 1
+        }
+    }
+
+    let ef_base = ef_override ?? idx.cfg.ef_search
+    let ef = if ef_base < top_k { top_k } else { ef_base }
+    let hits = idx.search_layer0_vnni_ro(q_i8_v, q_scale, q_sum, curr, ef)
+    let out: Vec<(agent_wiki.model.NodeId, f32)> = Vec.with_capacity(top_k)
+    for h in hits {
+        let sl = h.slot.to_u64()
+        if !idx.deleted[sl] {
+            out.push((idx.node_ids[sl], std.f32.clamp(h.sim, -1.0, 1.0)))
+            if out.len() >= top_k { break }
+        }
+    }
+    out
+}
+
+/// Multi-core lock-free parallel batch AVX-512 VNNI RaBitQ-4bit ANN search across all CPU cores (`Tasks`)!
+pub fn Rabitq4BitHnswIndex.search_batch_parallel(
+    idx: Rabitq4BitHnswIndex,
+    queries: Vec<Vec<f32>>,
+    top_k: u64,
+    ef_override: Option<u64>,
+) -> Vec<Vec<(agent_wiki.model.NodeId, f32)>> needs { std.tasks.Tasks } {
+    if queries.len() < 4 {
+        let out: Vec<Vec<(agent_wiki.model.NodeId, f32)>> = Vec.with_capacity(queries.len())
+        for q in queries { out.push(idx.search_ro(q.view_of(), top_k, ef_override)) }
+        return out
+    }
+    std.tasks.par_map(queries.view_of()) { q =>
+        idx.search_ro(q.view_of(), top_k, ef_override)
+    }
+}
+
+/// Decodes `.rq4` v3 binary cache directly from any `[u8]` slice (supports zero-copy `mmap`!)
+@overflow(wrap)
+pub fn Rabitq4BitHnswIndex.decode_rq4_bytes(buf: [u8]) -> Rabitq4BitHnswIndex fails { agent_wiki.WikiError } {
     if buf.len() < 64 || buf[0] != 'A' || buf[1] != 'W' || buf[2] != 'R' || buf[3] != 'Q' {
         fail agent_wiki.WikiError.Parse("invalid .rq4 header")
     }
@@ -807,6 +959,22 @@ pub fn Rabitq4BitHnswIndex.load_rq4(path: str) -> Rabitq4BitHnswIndex needs { st
     idx
 }
 
+/// Loads `.rq4` v3 binary cache directly into flat slabs: uses zero-copy OS `mmap` for >=64 KB
+/// files and zero-TLB-shootdown `Fs.read` for tiny files (<64 KB)!
+pub fn Rabitq4BitHnswIndex.load_rq4(path: str) -> Rabitq4BitHnswIndex needs { std.sys.Fs } fails { agent_wiki.WikiError } {
+    let use_mmap = if (try std.sys.Fs.stat(path)) is .Ok(st) { st.len >= 65536 } else { false }
+    if use_mmap {
+        if (try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))) is .Ok(rm) {
+            defer { let _ = try std.ReadMap.close(move rm) }
+            return Rabitq4BitHnswIndex.decode_rq4_bytes(rm.view_of())?
+        }
+    }
+    let raw = std.sys.Fs.read(path) catch {
+        e => fail agent_wiki.WikiError.Io(std.text.show(e))
+    }
+    Rabitq4BitHnswIndex.decode_rq4_bytes(raw.view_of())?
+}
+
 priv fn rd_u32(b: [u8], mut cur: u64) -> u32 {
     let v: u32 = b[cur].to_u32()
         | (b[cur + 1].to_u32() << 8)
@@ -822,7 +990,7 @@ priv fn rd_u64(b: [u8], mut cur: u64) -> u64 {
     lo | (hi << 32)
 }
 
-test "avx512 vnni rabitq-4bit hnsw achieves exact top-1 match at 7x compression" {
+test "avx512 vnni rabitq-4bit hnsw achieves exact top-1 match at 7x compression and multi-core batch parity" {
     let rq = Rabitq4BitHnswIndex.new(HnswConfig.default_new())
     let dim: u64 = 128
     let vecs: Vec<Vec<f32>> = []
@@ -838,4 +1006,11 @@ test "avx512 vnni rabitq-4bit hnsw achieves exact top-1 match at 7x compression"
     }
     let hits = rq.search(vecs[37].view_of(), 5, .Some(64))
     assert !hits.is_empty() && hits[0].0.raw == 38 && hits[0].1 > 0.94
+
+    // Multi-core PoolTasks parallel batch search MUST match single-threaded search exactly!
+    provide { std.tasks.PoolTasks } {
+        let batch: Vec<Vec<f32>> = [vecs[5].clone(), vecs[37].clone(), vecs[71].clone(), vecs[109].clone(), vecs[12].clone(), vecs[88].clone()]
+        let par_res = rq.search_batch_parallel(batch, 5, .Some(64))
+        assert par_res.len() == 6 && par_res[0][0].0.raw == 6 && par_res[1][0].0.raw == 38 && par_res[2][0].0.raw == 72 && par_res[3][0].0.raw == 110
+    }
 }

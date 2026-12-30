@@ -118,11 +118,14 @@ pub fn handle_mcp_jsonrpc_line(
 ) -> str {
     let raw: [u8] = line
     let cur = std.json.Cursor.new(raw)
-    let method = try { cur.field("method")?.as_str()? } catch { _ => "" }
-    let id_val = try { cur.field("id")?.as_u64()? } catch { _ => 1 }
+    let method = cur.str_or("method", "") catch { std.json.Bad { .. } => "invalid" }
+    let id_val = cur.u64_or("id", 1) catch { std.json.Bad { .. } => 1 }
 
     if method == "initialize" {
-        return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"agent_wiki_blood\",\"version\":\"0.1.0\"},\"capabilities\":{\"tools\":{},\"resources\":{}}}}"
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"agent_wiki_blood\",\"version\":\"0.2.0\"},\"capabilities\":{\"tools\":{},\"resources\":{}}}}"
+    }
+    if method == "notifications/initialized" {
+        return ""
     }
     if method == "tools/list" {
         let names = core_tool_names()
@@ -151,44 +154,110 @@ pub fn handle_mcp_jsonrpc_line(
         return sb.finish()
     }
     if method == "tools/call" {
-        let tname = try { cur.field("params")?.field("name")?.as_str()? } catch { _ => "" }
-        let query = try { cur.field("params")?.field("arguments")?.field("query")?.as_str()? } catch { _ => "" }
-        if tname == "wiki_search" {
-            let res = wiki.search(agent_wiki.retrieval.QueryRequest.current(query, now).with_top_k(5))
-            let out_sb = std.text.Builder.new()
-            for sn in res.ranked {
-                if wiki.store.node_view(sn.node_id) is .Some(n) {
-                    out_sb.push_str("${n.id.label()}: ${n.title}\\n")
+        let params_opt = cur.get_field("params") catch { std.json.Bad { .. } => .None }
+        if params_opt is .Some(pcur) {
+            let tname = pcur.str_or("name", "unknown") catch { std.json.Bad { .. } => "unknown" }
+            let args_opt = pcur.get_field("arguments") catch { std.json.Bad { .. } => .None }
+            let query = if args_opt is .Some(acur) {
+                if (try acur.opt_str("query")) is .Ok(.Some(s)) { s } else { "" }
+            } else { "" }
+
+            if tname == "wiki_search" {
+                let top_k = if args_opt is .Some(acur) {
+                    acur.u64_or("top_k", 5) catch { std.json.Bad { .. } => 5 }
+                } else { 5 }
+                let res = wiki.search(agent_wiki.retrieval.QueryRequest.current(query, now).with_top_k(top_k))
+                let out_sb = std.text.Builder.new()
+                for sn in res.ranked {
+                    if wiki.store.node_view(sn.node_id) is .Some(n) {
+                        out_sb.push_str("${n.id.label()}: ${n.title}\\n")
+                    }
+                }
+                let text_esc = out_sb.finish().replace("\"", "'")
+                return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$text_esc\"}]}}"
+            }
+            if tname == "wiki_pack" {
+                let budget = if args_opt is .Some(acur) {
+                    acur.u64_or("budget", 400) catch { std.json.Bad { .. } => 400 }
+                } else { 400 }
+                let pkt = wiki.pack(agent_wiki.retrieval.QueryRequest.current(query, now), agent_wiki.retrieval.PackerConfig.with_budget(budget))
+                let text_esc = pkt.rendered.replace("\"", "'").replace("\n", "\\n")
+                return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$text_esc\"}]}}"
+            }
+            if tname == "wiki_retain" {
+                let title = if args_opt is .Some(acur) {
+                    acur.str_or("title", "Untitled") catch { std.json.Bad { .. } => "Untitled" }
+                } else { "Untitled" }
+                let body = if args_opt is .Some(acur) {
+                    if (try acur.opt_str("body")) is .Ok(.Some(s)) { s } else { "" }
+                } else { "" }
+                let out_res = try wiki.retain(agent_wiki.model.NodeDraft.new(.Fact, title, body, now))
+                if out_res is .Ok(ret) {
+                    return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"retained ${ret.node_id.label()}\"}]}}"
                 }
             }
-            let text_esc = out_sb.finish().replace("\"", "'")
-            return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$text_esc\"}]}}"
-        }
-        if tname == "wiki_pack" {
-            let budget = try { cur.field("params")?.field("arguments")?.field("budget")?.as_u64()? } catch { _ => 400 }
-            let pkt = wiki.pack(agent_wiki.retrieval.QueryRequest.current(query, now), agent_wiki.retrieval.PackerConfig.with_budget(budget))
-            let text_esc = pkt.rendered.replace("\"", "'").replace("\n", "\\n")
-            return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$text_esc\"}]}}"
+            if tname == "wiki_dream" {
+                let rep = wiki.dream(now, agent_wiki.evolve.DreamConfig.default_new())
+                let msg = "dream complete: merged=${rep.duplicates_merged} archived=${rep.archived_procedures.len()} communities=${rep.communities_detected} workflows=${rep.induced_workflows.len()}"
+                return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$msg\"}]}}"
+            }
+            if tname == "wiki_dispatch" {
+                let msg = "nodes=${wiki.store.node_count()} edges=${wiki.store.edge_count()} rev=${wiki.store.revision}"
+                return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$msg\"}]}}"
+            }
         }
     }
     "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
 }
 
-/// Runs the production JSON-RPC 2.0 Stdio MCP server loop until EOF!
+/// Runs the production streaming JSON-RPC 2.0 Stdio MCP server loop (responds per-line immediately until EOF)!
 pub fn serve_mcp_stdio(
     mut wiki: agent_wiki.AgentWiki,
     profile: McpProfile,
     now: agent_wiki.model.Timestamp,
 ) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let raw = std.sys.Stdio.read_all_bytes(16_777_216)?
-    let txt = raw.to_str() catch { _ => "" }
-    for ln in txt.lines() {
-        let t = ln.trim()
-        if t.is_empty() { continue }
-        let resp = handle_mcp_jsonrpc_line(mut wiki, t, profile, now)
-        let out_s = "$resp\n"
-        let out_b: [u8] = out_s
-        std.sys.Stdio.write_out(out_b)?
+    let rx = std.bytes.Bytes.with_capacity(4096)
+    let pending = std.bytes.Bytes.with_capacity(4096)
+    loop () {
+        rx.clear()
+        let n = std.sys.Stdio.read_in(mut rx)?
+        if n == 0 {
+            if !pending.is_empty() {
+                let tail = pending.to_str() catch { std.Malformed { .. } => "invalid" }
+                let t = tail.trim()
+                if !t.is_empty() && t != "invalid" {
+                    let resp = handle_mcp_jsonrpc_line(mut wiki, t, profile, now)
+                    if !resp.is_empty() {
+                        let out_s = "$resp\n"
+                        let out_b: [u8] = out_s
+                        std.sys.Stdio.write_out(out_b)?
+                    }
+                }
+            }
+            break
+        }
+        pending.push_bytes(rx.view_of())
+        loop () {
+            let pv = pending.view_of()
+            let nl_pos: Option<u64> = for i in 0..pv.len() {
+                if pv[i] == '\n' { break .Some(i) }
+            } else { .None }
+            let .Some(nl) = nl_pos else { break }
+            let line_s = std.text.from_utf8_slice(pv[0..nl]) catch { std.Malformed { .. } => "invalid" }
+            let rem_len = pv.len() - (nl + 1)
+            let rem = std.bytes.Bytes.with_capacity(if rem_len > 64 { rem_len } else { 64 })
+            if rem_len > 0 { rem.push_bytes(pv[(nl + 1)..pv.len()]) }
+            pending = move rem
+            let t = line_s.trim()
+            if !t.is_empty() && t != "invalid" {
+                let resp = handle_mcp_jsonrpc_line(mut wiki, t, profile, now)
+                if !resp.is_empty() {
+                    let out_s = "$resp\n"
+                    let out_b: [u8] = out_s
+                    std.sys.Stdio.write_out(out_b)?
+                }
+            }
+        }
     }
 }
 

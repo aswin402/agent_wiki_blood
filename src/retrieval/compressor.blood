@@ -58,7 +58,7 @@ priv fn log_template_sig(line: str) -> str {
             b.push_byte(c)
         }
     }
-    b.to_str() catch { _ => line.clone() }
+    b.to_str() catch { std.Malformed { .. } => line.clone() }
 }
 
 /// Headroom `SmartCrusher` for Logs: collapses repetitive routine lines via structural template

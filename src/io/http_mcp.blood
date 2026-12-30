@@ -32,8 +32,13 @@ pub fn is_safe_sidecar_url(url: str) -> bool {
 
 /// Parses a raw HTTP/1.1 request payload into `HttpRequest`.
 pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
-    let split_pos = raw.find("\r\n\r\n") catch { _ => raw.find("\n\n") catch { _ => return .None } }
-    let sep_len: u64 = if raw.contains("\r\n\r\n") { 4 } else { 2 }
+    let sep_len: u64 = 4
+    let split_pos = raw.find("\r\n\r\n") catch {
+        NotFound { .. } => {
+            sep_len = 2
+            raw.find("\n\n") catch { NotFound { .. } => return .None }
+        }
+    }
     let head_v: view str = raw[0..split_pos]
     let body_v: view str = raw[(split_pos + sep_len)..raw.len()]
     let head = std.text.Builder.from_str(head_v).finish()
@@ -64,6 +69,57 @@ pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
     .Some(HttpRequest { method, path, host, origin, accept_sse, body })
 }
 
+/// Extracts `Content-Length` from an HTTP/1.1 header section (case-insensitive).
+priv fn parse_http_content_length(header_text: str) -> u64 {
+    for ln in header_text.lines() {
+        if (try ln.find(":")) is .Ok(col) {
+            let kv: view str = ln[0..col]
+            let k = std.text.ascii_lower_str(std.text.Builder.from_str(kv).finish().trim())
+            if k == "content-length" {
+                let vv: view str = ln[(col + 1)..ln.len()]
+                let vs = std.text.Builder.from_str(vv).finish().trim()
+                let parsed: Option<u64> = try std.num.parse_u64(vs)
+                return parsed ?? 0
+            }
+        }
+    }
+    0
+}
+
+/// Reads one complete HTTP/1.1 request (headers + full `Content-Length` body) from a TCP socket.
+pub fn read_http_request_from_fd(
+    fd: std.os.Fd,
+    mut rx_buf: std.bytes.Bytes,
+) -> Option<str> needs { std.sys.Net } {
+    rx_buf.clear()
+    let max_req: u64 = 4_194_304
+    let header_end: Option<u64> = .None
+    let content_len: u64 = 0
+
+    while rx_buf.len() < max_req {
+        let n = std.sys.Net.recv_upto(fd, mut rx_buf, 4096) catch { std.sys.IoError { .. } => return .None }
+        if n == 0 { break }
+        if header_end is .None {
+            let cur_s = rx_buf.to_str() catch { std.Malformed { .. } => return .None }
+            if (try cur_s.find("\r\n\r\n")) is .Ok(pos) {
+                let hv: view str = cur_s[0..pos]
+                content_len = parse_http_content_length(std.text.Builder.from_str(hv).finish())
+                header_end = .Some(pos + 4)
+            } else if (try cur_s.find("\n\n")) is .Ok(pos) {
+                let hv: view str = cur_s[0..pos]
+                content_len = parse_http_content_length(std.text.Builder.from_str(hv).finish())
+                header_end = .Some(pos + 2)
+            }
+        }
+        if header_end is .Some(hend) {
+            if rx_buf.len() >= hend + content_len { break }
+        }
+    }
+    if rx_buf.is_empty() { return .None }
+    let s = rx_buf.to_str() catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
 /// Handles a Streamable HTTP/1.1 MCP request (`POST /mcp`, `GET /health`, `GET /wiki/...`) returning a complete HTTP/1.1 response!
 pub fn handle_http_mcp_request(
     mut wiki: agent_wiki.AgentWiki,
@@ -72,24 +128,66 @@ pub fn handle_http_mcp_request(
     now: agent_wiki.model.Timestamp,
 ) -> str {
     let .Some(req) = parse_http_request(raw_http) else {
-        return "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\n\r\nBad Request"
+        return "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 11\r\n\r\nBad Request"
     }
     if !is_safe_loopback_origin(req.host, req.origin) {
-        return "HTTP/1.1 403 Forbidden\r\nContent-Length: 21\r\n\r\nCSRF Origin Forbidden"
+        return "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 21\r\n\r\nCSRF Origin Forbidden"
     }
     if req.method == "GET" && req.path == "/health" {
-        let body = "{\"ok\":true,\"nodes\":${wiki.store.node_count()},\"edges\":${wiki.store.edge_count()}}"
-        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+        let body = "{\"ok\":true,\"version\":\"0.2.0\",\"nodes\":${wiki.store.node_count()},\"edges\":${wiki.store.edge_count()}}"
+        return "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
     }
     if req.method == "POST" && req.path == "/mcp" {
         let json_resp = handle_mcp_jsonrpc_line(mut wiki, req.body.trim(), profile, now)
         if req.accept_sse {
             let sse = "event: message\ndata: $json_resp\n\n"
-            return "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: ${sse.len()}\r\n\r\n$sse"
+            return "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: ${sse.len()}\r\n\r\n$sse"
         }
-        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json_resp.len()}\r\n\r\n$json_resp"
+        return "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: ${json_resp.len()}\r\n\r\n$json_resp"
     }
-    "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found"
+    "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 9\r\n\r\nNot Found"
+}
+
+/// Serves Streamable HTTP/1.1 + SSE MCP requests on an already-bound TCP listener fd.
+/// `max_requests == 0` runs continuously; `max_requests > 0` stops cleanly after that many connections.
+pub fn serve_http_mcp_on_listener(
+    mut wiki: agent_wiki.AgentWiki,
+    listener: std.os.Fd,
+    profile: McpProfile,
+    now: agent_wiki.model.Timestamp,
+    max_requests: u64,
+) -> u64 needs { std.sys.Net } fails { agent_wiki.WikiError } {
+    let rx_buf = std.bytes.Bytes.with_capacity(4096)
+    let handled: u64 = 0
+    while max_requests == 0 || handled < max_requests {
+        let client = std.sys.Net.accept(listener) catch {
+            e => fail agent_wiki.WikiError.Io("http-mcp accept failed: ${std.text.show(e)}")
+        }
+        defer { std.sys.Net.close_quiet(move client) }
+        if read_http_request_from_fd(client, mut rx_buf) is .Some(raw_http) {
+            let resp = handle_http_mcp_request(mut wiki, raw_http, profile, now)
+            let rb: [u8] = resp
+            let _ = try std.sys.Net.send(client, rb)
+            handled += 1
+        }
+    }
+    handled
+}
+
+/// Binds a live loopback Streamable HTTP/1.1 + SSE MCP server on `127.0.0.1:<port>`!
+pub fn serve_http_mcp_tcp(
+    mut wiki: agent_wiki.AgentWiki,
+    port: u16,
+    profile: McpProfile,
+    now: agent_wiki.model.Timestamp,
+    max_requests: u64,
+) -> u64 needs { std.sys.Net } fails { agent_wiki.WikiError } {
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128, v6_only: .None }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), opts) catch {
+        e => fail agent_wiki.WikiError.Io("http-mcp listen on 127.0.0.1:$port failed: ${std.text.show(e)}")
+    }
+    defer { std.sys.Net.close_quiet(move listener) }
+    serve_http_mcp_on_listener(mut wiki, listener, profile, now, max_requests)?
 }
 
 test "streamable HTTP MCP handles JSON, SSE framing, and blocks CSRF/SSRF attacks" {
@@ -110,4 +208,52 @@ test "streamable HTTP MCP handles JSON, SSE framing, and blocks CSRF/SSRF attack
     // 3. SSRF cloud metadata endpoint MUST be rejected!
     assert is_safe_sidecar_url("http://127.0.0.1:8080/embedding")
     assert !is_safe_sidecar_url("http://169.254.169.254/latest/meta-data/")
+}
+
+test "live TCP loopback HTTP-MCP server serves GET /health and POST /mcp SSE" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let now = agent_wiki.model.Timestamp.new(100)
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16, v6_only: .None }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), opts)?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let port = std.sys.Net.local_port(listener)?
+
+        scope {
+            let srv = fork {
+                let sw = agent_wiki.AgentWiki.new()
+                let _ = try sw.retain(agent_wiki.model.NodeDraft.new(.Fact, "Loopback WAL", "Zero copy durability", now))
+                let _ = try serve_http_mcp_on_listener(mut sw, listener, .Core, now, 2)
+            }
+            errdefer { std.tasks.Task.cancel(move srv) }
+            // Request 1: GET /health
+            let c1 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+            defer { std.sys.Net.close_quiet(move c1) }
+            let q1: [u8] = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"
+            std.sys.Net.send(c1, q1)?
+            let b1 = std.bytes.Bytes.with_capacity(512)
+            loop () {
+                let r = std.sys.Net.recv_upto(c1, mut b1, 512)?
+                if r == 0 { break }
+            }
+            let s1 = b1.to_str()?
+            assert s1.contains("200 OK") && s1.contains("\"nodes\":1")
+
+            // Request 2: POST /mcp SSE
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"loopback wal\"}}}"
+            let req2 = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAccept: text/event-stream\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+            let c2 = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+            defer { std.sys.Net.close_quiet(move c2) }
+            let q2: [u8] = req2
+            std.sys.Net.send(c2, q2)?
+            let b2 = std.bytes.Bytes.with_capacity(1024)
+            loop () {
+                let r = std.sys.Net.recv_upto(c2, mut b2, 1024)?
+                if r == 0 { break }
+            }
+            let s2 = b2.to_str()?
+            assert s2.contains("text/event-stream") && s2.contains("Loopback WAL")
+
+            std.tasks.Task.join_ok(move srv)
+        }
+    }
 }

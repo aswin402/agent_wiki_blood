@@ -202,11 +202,21 @@ pub fn RetrievalEngine.default_new() -> RetrievalEngine {
 }
 
 priv fn RetrievalEngine.ensure_scratch(mut eng: RetrievalEngine, n: u64) {
-    while eng.slot_seed.len() < n { eng.slot_seed.push(SeedSignals.zero()) }
-    while eng.slot_has_seed.len() < n { eng.slot_has_seed.push(false) }
-    while eng.slot_ppr.len() < n { eng.slot_ppr.push(0.0) }
-    while eng.slot_in_cand.len() < n { eng.slot_in_cand.push(false) }
-    while eng.slot_activated.len() < n { eng.slot_activated.push(false) }
+    if eng.slot_seed.len() < n {
+        let extra = n - eng.slot_seed.len()
+        eng.slot_seed.reserve(extra)
+        eng.slot_has_seed.reserve(extra)
+        eng.slot_ppr.reserve(extra)
+        eng.slot_in_cand.reserve(extra)
+        eng.slot_activated.reserve(extra)
+        for _ in 0..extra {
+            eng.slot_seed.push(SeedSignals.zero())
+            eng.slot_has_seed.push(false)
+            eng.slot_ppr.push(0.0)
+            eng.slot_in_cand.push(false)
+            eng.slot_activated.push(false)
+        }
+    }
 }
 
 /// Runs the full 5-stage Cognitive-Spectral Retrieval Pipeline.
@@ -457,9 +467,15 @@ pub fn RetrievalEngine.search(
                 .Workflow => { if node.status == .Active { base_score *= 1.45 } }
                 .Skill => base_score *= if ppr > 0.20 { 1.65 } else { 1.25 }
                 .WikiPage => base_score *= if ppr > 0.25 { 1.32 } else { 1.12 }
-                .Fact | .Entity => {
+                .Fact => {
                     if has_proc_cand && lex > 0.55 && store.incident_degree(nid) > 0 {
                         base_score *= 0.70
+                    }
+                }
+                .Entity => {
+                    if has_proc_cand && store.incident_degree(nid) > 0 {
+                        if lex > 0.55 { base_score *= 0.70 }
+                        else if lex > 0.35 || ppr > 0.75 { base_score *= 0.78 }
                     }
                 }
                 _ => ()
