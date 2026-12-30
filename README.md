@@ -158,7 +158,31 @@ Measured head-to-head on the **same AMD Zen 4 (`x86-64-v3` + AVX-512 VNNI) machi
   ```
 * *(Optional, for Profile-Guided Optimization)* `llvm-profdata` (`llvm-profdata-21` or `llvm-profdata-18`)
 
-### Installation
+<a id="installation"></a>
+### Quick Install & One-Command MCP Setup (Linux x86-64 / Source Fallback)
+
+Install the prebuilt standalone binary (`SHA-256` verified) into `~/.local/bin/agent_wiki_blood` in one command:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/aswin402/agent_wiki_blood/main/install.sh | sh
+```
+
+Or install **and automatically wire your MCP clients** + index your current repo in one shot:
+
+```sh
+# Claude Code
+curl -fsSL https://raw.githubusercontent.com/aswin402/agent_wiki_blood/main/install.sh | sh -s -- --mcp claude --sync .
+
+# Cursor
+curl -fsSL https://raw.githubusercontent.com/aswin402/agent_wiki_blood/main/install.sh | sh -s -- --mcp cursor --sync .
+
+# OpenCode / Windsurf / VS Code / Auto-detect all installed clients
+curl -fsSL https://raw.githubusercontent.com/aswin402/agent_wiki_blood/main/install.sh | sh -s -- --mcp all --sync .
+```
+
+> **macOS / ARM64 or host-native AVX-512 build:** pass `--from-source` (auto-detected if Blood is installed). Supports `--dir <BIN_DIR>`, `--db <WIKI_PATH>`, `--version <TAG>`, and `--dry-run`.
+
+### Building From Source
 
 1. Clone the repository:
    ```sh
