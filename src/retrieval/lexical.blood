@@ -1,0 +1,1094 @@
+namespace agent_wiki.retrieval
+
+const BM25_K1: f64 = 1.4
+const BM25_B: f64 = 0.65
+const BM25_DELTA: f64 = 0.5
+const RRF_K: f64 = 35.0
+const BMW_BLOCK_SIZE: u64 = 64
+
+/// Compact 8-byte `(doc_slot, weight)` posting entry (same dense layout as Rust).
+@derive(Copy, Eq)
+pub struct Posting {
+    pub doc_idx: u32
+    pub weight: f32
+}
+
+/// Compact 8-byte `(trigram_hash, weight)` entry in flat contiguous trigram arena.
+@derive(Copy, Eq)
+pub struct ArenaTrigram {
+    pub hash: u32
+    pub weight: f32
+}
+
+@derive(Copy, Eq)
+pub struct IndexedDoc {
+    pub id: agent_wiki.model.NodeId
+    pub weighted_len: f64
+    pub trigram_start: u32
+    pub trigram_len: u32
+    pub trigger_len: u64
+}
+
+@derive(Copy, Eq)
+pub struct PostingBlock {
+    pub max_doc_idx: u64
+    pub max_score: f64
+    pub start: u64
+    pub end: u64
+}
+
+/// Per-node seed signals produced by the multi-signal lexical/semantic scorer.
+@derive(Copy, Eq, Show)
+pub struct SeedSignals {
+    pub bm25: f64
+    pub raw_bm25: f64
+    pub term_coverage: f64
+    pub trigram: f64
+    pub dense: f64
+    pub trigger_hit: f64
+    pub fused: f64
+}
+
+pub fn SeedSignals.zero() -> SeedSignals {
+    SeedSignals { bm25: 0.0, raw_bm25: 0.0, term_coverage: 0.0, trigram: 0.0, dense: 0.0, trigger_hit: 0.0, fused: 0.0 }
+}
+
+/// Compact seed hit returned by `score_query_fast` (ZERO BTreeMap tree-node allocations!).
+@derive(Copy, Eq)
+pub struct LexicalSeedHit {
+    pub node_id: agent_wiki.model.NodeId
+    pub signals: SeedSignals
+}
+
+/// Min-heap element for O(log K) Block-Max WAND top-k tracking (worst score pops first).
+@derive(Copy)
+pub struct BmwHeapEntry {
+    pub doc_idx: u64
+    pub node_id: agent_wiki.model.NodeId
+    pub score: f64
+    pub matched: u64
+}
+
+impl Eq for BmwHeapEntry {
+    fn eq(a: BmwHeapEntry, b: BmwHeapEntry) -> bool {
+        a.doc_idx == b.doc_idx && a.score.to_bits() == b.score.to_bits()
+    }
+}
+
+impl Ord for BmwHeapEntry {
+    fn cmp(a: BmwHeapEntry, b: BmwHeapEntry) -> Ordering {
+        // Reversed score so max-heap pops the LOWEST score first!
+        if a.score < b.score {
+            .Greater
+        } else if a.score > b.score {
+            .Less
+        } else if a.node_id.raw < b.node_id.raw {
+            .Less
+        } else if a.node_id.raw > b.node_id.raw {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    fn unordered(v: BmwHeapEntry) -> bool {
+        v.score != v.score
+    }
+}
+
+@derive(Copy)
+struct BmwCursor {
+    tid: u64
+    idf: f64
+    q_boost: f64
+    max_upper: f64
+    pos: u64
+    blk_idx: u64
+    cur_doc: u64
+}
+
+/// Zero-hash hot-path lexical & subword inverted index with:
+/// - **Dense O(1) slot indexing**: `NodeId(k)` lives at `docs[k - 1]` (ZERO `id_to_idx` HashMap!).
+/// - **Zero-alloc `lookup_bytes`**: query tokens stream through a single `Bytes` scratchpad straight
+///   into `term_to_id.lookup_bytes(...)` with ZERO `str` allocations per query!
+/// - **Score-exact 64-doc Block-Max WAND** (`std.BinaryHeap` + `replace_top`).
+/// - **O(delta) incremental append sync** with `< 2%` avg-length drift guard.
+pub struct LexicalIndex {
+    pub built_revision: u64
+    pub doc_count: u64
+    pub total_weighted_len: f64
+    pub avg_doc_len: f64
+    pub bmw_ref_avg_len: f64
+    pub incremental_syncs: u64
+    pub full_rebuilds: u64
+    pub docs: Vec<IndexedDoc>
+    pub trigram_arena: Vec<ArenaTrigram>
+    pub term_to_id: Map<str, u32>
+    pub postings: Vec<Vec<Posting>>
+    pub block_max: Vec<Vec<PostingBlock>>
+    pub term_max_score: Vec<f64>
+    pub trigger_postings: Vec<Vec<u32>>
+    pub trigram_postings: Map<u32, Vec<Posting>>
+    pub dense_docs: Vec<u64>
+    // Pre-allocated O(touched) reusable scratchpad arrays.
+    pub scratch_bm25: Vec<f64>
+    pub scratch_term_hits: Vec<u16>
+    pub scratch_tri: Vec<f64>
+    pub scratch_trig: Vec<f64>
+    pub scratch_trig_hits: Vec<u64>
+    pub scratch_dense: Vec<f64>
+    pub scratch_rrf: Vec<f64>
+    pub scratch_touched: Vec<bool>
+    pub scratch_touched_list: Vec<u64>
+    pub scratch_bm25_list: Vec<u64>
+    pub scratch_tri_list: Vec<u64>
+    pub scratch_trig_list: Vec<u64>
+    pub scratch_dense_list: Vec<u64>
+    pub scratch_q_trigrams: Vec<TrigramEntry>
+    pub scratch_tok_buf: std.bytes.Bytes
+    pub scratch_raw_tids: Vec<u64>
+    pub scratch_q_hashes: Vec<u64>
+    pub scratch_q_pairs: Vec<(u64, u64)>
+}
+
+pub fn LexicalIndex.new() -> LexicalIndex {
+    LexicalIndex {
+        built_revision: 0,
+        doc_count: 0,
+        total_weighted_len: 0.0,
+        avg_doc_len: 1.0,
+        bmw_ref_avg_len: 1.0,
+        incremental_syncs: 0,
+        full_rebuilds: 0,
+        docs: [],
+        trigram_arena: [],
+        term_to_id: Map.new(),
+        postings: [],
+        block_max: [],
+        term_max_score: [],
+        trigger_postings: [],
+        trigram_postings: Map.new(),
+        dense_docs: [],
+        scratch_bm25: [],
+        scratch_term_hits: [],
+        scratch_tri: [],
+        scratch_trig: [],
+        scratch_trig_hits: [],
+        scratch_dense: [],
+        scratch_rrf: [],
+        scratch_touched: [],
+        scratch_touched_list: Vec.with_capacity(128),
+        scratch_bm25_list: Vec.with_capacity(128),
+        scratch_tri_list: Vec.with_capacity(128),
+        scratch_trig_list: Vec.with_capacity(32),
+        scratch_dense_list: Vec.with_capacity(32),
+        scratch_q_trigrams: Vec.with_capacity(64),
+        scratch_tok_buf: std.bytes.Bytes.with_capacity(32),
+        scratch_raw_tids: Vec.with_capacity(16),
+        scratch_q_hashes: Vec.with_capacity(16),
+        scratch_q_pairs: Vec.with_capacity(16),
+    }
+}
+
+pub fn LexicalIndex.sync_stats(idx: LexicalIndex) -> (u64, u64) {
+    (idx.incremental_syncs, idx.full_rebuilds)
+}
+
+pub fn LexicalIndex.vocab_size(idx: LexicalIndex) -> u64 {
+    idx.term_to_id.len()
+}
+
+pub fn LexicalIndex.trigram_arena_len(idx: LexicalIndex) -> u64 {
+    idx.trigram_arena.len()
+}
+
+priv fn LexicalIndex.intern_term_bytes(mut idx: LexicalIndex, bs: [u8]) -> u64 {
+    if idx.term_to_id.lookup_bytes(bs) is .Some(tid) {
+        return tid.to_u64()
+    }
+    let tid = idx.postings.len()
+    if (try std.text.from_utf8_slice(bs)) is .Ok(s) {
+        idx.term_to_id.insert(move s, tid.to_u32())
+    }
+    idx.postings.push([])
+    idx.block_max.push([])
+    idx.term_max_score.push(0.0)
+    idx.trigger_postings.push([])
+    tid
+}
+
+/// Synchronizes the lexical index with `store`, automatically taking the O(delta) incremental path.
+pub fn LexicalIndex.sync(mut idx: LexicalIndex, store: agent_wiki.graph.HypergraphStore) {
+    let store_rev = store.revision
+    let store_n = store.node_count()
+    if idx.built_revision == store_rev && idx.doc_count == store_n {
+        return
+    }
+    if idx.built_revision > 0 && idx.doc_count > 0 && store_n >= idx.doc_count {
+        if store.dirty_nodes_since(idx.built_revision) is .Some(dirty_ids) {
+            if dirty_ids.is_empty() && store_n == idx.doc_count {
+                idx.built_revision = store_rev
+                idx.incremental_syncs += 1
+                return
+            }
+            let can_append = dirty_ids.len() <= 64 && idx.doc_count + dirty_ids.len() == store_n
+            if can_append {
+                let all_new = true
+                for nid in dirty_ids {
+                    if nid.slot() < idx.doc_count || !store.has_node(nid) {
+                        all_new = false
+                        break
+                    }
+                }
+                if all_new && idx.try_incremental_append(store, dirty_ids, store_rev) {
+                    idx.incremental_syncs += 1
+                    return
+                }
+            }
+        }
+    }
+    idx.rebuild_full(store)
+}
+
+priv fn LexicalIndex.try_incremental_append(
+    mut idx: LexicalIndex,
+    store: agent_wiki.graph.HypergraphStore,
+    dirty_ids: Vec<agent_wiki.model.NodeId>,
+    store_rev: u64,
+) -> bool {
+    let sorted = dirty_ids.clone()
+    sorted.sort()
+    let touched_terms: Vec<u64> = Vec.with_capacity(sorted.len() * 16)
+    for nid in sorted {
+        let .Some(node) = store.node_view(nid) else { return false }
+        if node.id.slot() != idx.docs.len() { return false }
+        idx.index_single_node(node, mut touched_terms, true)
+    }
+    idx.doc_count = idx.docs.len()
+    idx.avg_doc_len = if idx.doc_count == 0 { 1.0 } else { std.f64.max(idx.total_weighted_len / idx.doc_count.to_f64(), 1.0) }
+    let rel_drift = std.f64.abs(idx.avg_doc_len - idx.bmw_ref_avg_len) / std.f64.max(idx.bmw_ref_avg_len, 1.0)
+    if rel_drift > 0.02 { return false }
+
+    touched_terms.sort()
+    let n_docs = idx.doc_count.to_f64()
+    let prev: u64 = std.u64.MAX
+    for tid in touched_terms {
+        if tid != prev {
+            idx.rebuild_term_blocks(tid, n_docs)
+            prev = tid
+        }
+    }
+    idx.resize_scratch(idx.doc_count)
+    idx.built_revision = store_rev
+    true
+}
+
+priv fn LexicalIndex.rebuild_full(mut idx: LexicalIndex, store: agent_wiki.graph.HypergraphStore) {
+    idx.docs.clear()
+    idx.trigram_arena.clear()
+    idx.term_to_id.clear()
+    idx.postings.clear()
+    idx.block_max.clear()
+    idx.term_max_score.clear()
+    idx.trigram_postings.clear()
+    idx.trigger_postings.clear()
+    idx.dense_docs.clear()
+    idx.total_weighted_len = 0.0
+    idx.doc_count = store.node_count()
+    idx.docs.reserve(idx.doc_count)
+
+    let dummy_touched: Vec<u64> = []
+    for i in 0..store.nodes.len() {
+        idx.index_single_node(store.nodes[i], mut dummy_touched, false)
+    }
+    idx.avg_doc_len = if idx.doc_count == 0 { 1.0 } else { std.f64.max(idx.total_weighted_len / idx.doc_count.to_f64(), 1.0) }
+    idx.bmw_ref_avg_len = idx.avg_doc_len
+
+    let n_docs = idx.doc_count.to_f64()
+    for tid in 0..idx.postings.len() {
+        idx.rebuild_term_blocks(tid, n_docs)
+    }
+    idx.resize_scratch(idx.doc_count)
+    idx.built_revision = store.revision
+    idx.full_rebuilds += 1
+}
+
+priv fn LexicalIndex.index_single_node(
+    mut idx: LexicalIndex,
+    node: agent_wiki.model.Node,
+    mut touched_terms: Vec<u64>,
+    track_touched: bool,
+) {
+    let doc_idx = idx.docs.len()
+    let doc_u32 = doc_idx.to_u32()
+
+    // Accumulate term weights using interned TermIds directly (zero intermediate String HashMap!).
+    let local_tids: Vec<u64> = Vec.with_capacity(32)
+    let local_weights: Vec<f64> = Vec.with_capacity(32)
+    let tok_buf = std.bytes.Bytes.with_capacity(32)
+
+    idx.accum_field_direct(node.title, 3.0, mut tok_buf, mut local_tids, mut local_weights)
+    for t in node.triggers { idx.accum_field_direct(t, 3.2, mut tok_buf, mut local_tids, mut local_weights) }
+    for t in node.tags { idx.accum_field_direct(t, 2.4, mut tok_buf, mut local_tids, mut local_weights) }
+
+    let q_tri = std.mem.take(mut idx.scratch_q_trigrams)
+    q_tri.clear()
+    push_raw_trigrams(node.title, mut tok_buf, mut q_tri)
+    for t in node.tags { push_raw_trigrams(t, mut tok_buf, mut q_tri) }
+
+    if node.index_fields.is_empty() {
+        idx.accum_field_direct(node.content.digest, 1.5, mut tok_buf, mut local_tids, mut local_weights)
+        idx.accum_field_direct(node.content.full, 1.0, mut tok_buf, mut local_tids, mut local_weights)
+        if node.claim_key is .Some(ck) {
+            idx.accum_field_direct(ck.subject, 2.6, mut tok_buf, mut local_tids, mut local_weights)
+            idx.accum_field_direct(ck.predicate, 2.2, mut tok_buf, mut local_tids, mut local_weights)
+            idx.accum_field_direct(ck.value, 2.2, mut tok_buf, mut local_tids, mut local_weights)
+        }
+        for step in node.workflow_steps {
+            idx.accum_field_direct(step, 1.8, mut tok_buf, mut local_tids, mut local_weights)
+        }
+        for t in node.triggers { push_raw_trigrams(t, mut tok_buf, mut q_tri) }
+        push_raw_trigrams(node.content.digest, mut tok_buf, mut q_tri)
+    } else {
+        for key in node.index_fields {
+            if node.extra_frontmatter.get_view(key) is .Some(val) {
+                idx.accum_field_direct(val, 2.0, mut tok_buf, mut local_tids, mut local_weights)
+                push_raw_trigrams(val, mut tok_buf, mut q_tri)
+            }
+        }
+    }
+
+    // Merge duplicate local TermIds in place via small sort + fold.
+    let weighted_len: f64 = 0.0
+    if !local_tids.is_empty() {
+        let pairs: Vec<(u64, f64)> = Vec.with_capacity(local_tids.len())
+        for i in 0..local_tids.len() { pairs.push((local_tids[i], local_weights[i])) }
+        pairs.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+        let cur_tid = pairs[0].0
+        let cur_w = pairs[0].1
+        for i in 1..pairs.len() {
+            if pairs[i].0 == cur_tid {
+                cur_w += pairs[i].1
+            } else {
+                weighted_len += cur_w
+                idx.postings[cur_tid].push(Posting { doc_idx: doc_u32, weight: cur_w.to_f32() })
+                if track_touched { touched_terms.push(cur_tid) }
+                cur_tid = pairs[i].0
+                cur_w = pairs[i].1
+            }
+        }
+        weighted_len += cur_w
+        idx.postings[cur_tid].push(Posting { doc_idx: doc_u32, weight: cur_w.to_f32() })
+        if track_touched { touched_terms.push(cur_tid) }
+    }
+    if weighted_len < 1.0 { weighted_len = 1.0 }
+    idx.total_weighted_len += weighted_len
+
+    // Finalize trigrams directly into flat trigram_arena.
+    finalize_trigrams(mut q_tri)
+    let trigram_start = idx.trigram_arena.len().to_u32()
+    for i in 0..q_tri.len() {
+        let tg = q_tri[i].hash
+        let wf = q_tri[i].weight.to_f32()
+        idx.trigram_arena.push(ArenaTrigram { hash: tg, weight: wf })
+        idx.trigram_postings.push_entry(tg, Posting { doc_idx: doc_u32, weight: wf })
+    }
+    let trigram_len = idx.trigram_arena.len().to_u32() - trigram_start
+    idx.scratch_q_trigrams = move q_tri
+
+    // Trigger postings (deduped TermIds).
+    let trig_tids: Vec<u64> = []
+    for t in node.triggers {
+        for_each_token_bytes_with_buf(t, mut tok_buf) { bs =>
+            let tid = idx.intern_term_bytes(bs)
+            if !trig_tids.contains(tid) { trig_tids.push(tid) }
+        }
+    }
+    let trigger_len = trig_tids.len()
+    for tid in trig_tids {
+        idx.trigger_postings[tid].push(doc_u32)
+    }
+
+    if node.embedding is .Some(_) {
+        idx.dense_docs.push(doc_idx)
+    }
+    idx.docs.push(IndexedDoc { id: node.id, weighted_len, trigram_start, trigram_len, trigger_len })
+}
+
+priv fn LexicalIndex.accum_field_direct(
+    mut idx: LexicalIndex,
+    text: str,
+    field_weight: f64,
+    mut tok_buf: std.bytes.Bytes,
+    mut out_tids: Vec<u64>,
+    mut out_weights: Vec<f64>,
+) {
+    for_each_token_bytes_with_buf(text, mut tok_buf) { bs =>
+        let tid = idx.intern_term_bytes(bs)
+        out_tids.push(tid)
+        out_weights.push(field_weight)
+    }
+}
+
+priv fn LexicalIndex.rebuild_term_blocks(mut idx: LexicalIndex, tid: u64, n_docs: f64) {
+    let list_len = idx.postings[tid].len()
+    if list_len == 0 {
+        idx.block_max[tid].clear()
+        idx.term_max_score[tid] = 0.0
+        return
+    }
+    let df = list_len.to_f64()
+    let idf = std.f64.max(std.f64.ln((n_docs + 1.0) / (df + 0.5)), 0.15)
+    let blocks: Vec<PostingBlock> = Vec.with_capacity((list_len + BMW_BLOCK_SIZE - 1) / BMW_BLOCK_SIZE)
+    let global_max: f64 = 0.0
+    let inv_avg = 1.0 / std.f64.max(idx.avg_doc_len, 1.0e-9)
+    let one_minus_b = 1.0 - BM25_B
+    let k1_plus_1 = BM25_K1 + 1.0
+
+    let start: u64 = 0
+    while start < list_len {
+        let end = if start + BMW_BLOCK_SIZE < list_len { start + BMW_BLOCK_SIZE } else { list_len }
+        let blk_max: f64 = 0.0
+        for p in start..end {
+            let entry = idx.postings[tid][p]
+            let doc_idx = entry.doc_idx.to_u64()
+            let tf = entry.weight.to_f64()
+            let doc_len = idx.docs[doc_idx].weighted_len
+            let norm = one_minus_b + BM25_B * (doc_len * inv_avg)
+            let tf_sat = ((tf * k1_plus_1) / (tf + BM25_K1 * norm)) + BM25_DELTA
+            let sc = idf * tf_sat
+            if sc > blk_max { blk_max = sc }
+        }
+        if blk_max > global_max { global_max = blk_max }
+        blocks.push(PostingBlock {
+            max_doc_idx: idx.postings[tid][end - 1].doc_idx.to_u64(),
+            max_score: blk_max,
+            start,
+            end,
+        })
+        start = end
+    }
+    idx.term_max_score[tid] = global_max
+    idx.block_max[tid] = move blocks
+}
+
+priv fn LexicalIndex.resize_scratch(mut idx: LexicalIndex, n: u64) {
+    while idx.scratch_bm25.len() < n { idx.scratch_bm25.push(0.0) }
+    while idx.scratch_term_hits.len() < n { idx.scratch_term_hits.push(0) }
+    while idx.scratch_tri.len() < n { idx.scratch_tri.push(0.0) }
+    while idx.scratch_trig.len() < n { idx.scratch_trig.push(0.0) }
+    while idx.scratch_trig_hits.len() < n { idx.scratch_trig_hits.push(0) }
+    while idx.scratch_dense.len() < n { idx.scratch_dense.push(0.0) }
+    while idx.scratch_rrf.len() < n { idx.scratch_rrf.push(0.0) }
+    while idx.scratch_touched.len() < n { idx.scratch_touched.push(false) }
+    idx.scratch_bm25.truncate(n)
+    idx.scratch_term_hits.truncate(n)
+    idx.scratch_tri.truncate(n)
+    idx.scratch_trig.truncate(n)
+    idx.scratch_trig_hits.truncate(n)
+    idx.scratch_dense.truncate(n)
+    idx.scratch_rrf.truncate(n)
+    idx.scratch_touched.truncate(n)
+}
+
+/// Returns `(start, len)` bounds inside `trigram_arena` for O(1) zero-hash trigram cosine!
+pub fn LexicalIndex.node_trigram_range(idx: LexicalIndex, id: agent_wiki.model.NodeId) -> Option<(u64, u64)> {
+    if id.raw == 0 || id.raw > idx.docs.len() { return .None }
+    let d = idx.docs[id.slot()]
+    .Some((d.trigram_start.to_u64(), d.trigram_len.to_u64()))
+}
+
+/// Zero-alloc O(|a| + |b|) exact trigram cosine directly over `trigram_arena` ranges!
+pub fn trigram_arena_cosine(arena: Vec<ArenaTrigram>, a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> f64 {
+    if a_len == 0 || b_len == 0 { return 0.0 }
+    let i = a_start
+    let a_end = a_start + a_len
+    let j = b_start
+    let b_end = b_start + b_len
+    let dot: f64 = 0.0
+    while i < a_end && j < b_end {
+        let ha = arena[i].hash
+        let hb = arena[j].hash
+        if ha == hb {
+            dot += arena[i].weight.to_f64() * arena[j].weight.to_f64()
+            i += 1
+            j += 1
+        } else if ha < hb {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    std.f64.clamp(dot, 0.0, 1.0)
+}
+
+/// Zero-allocation O(touched) hot-path scorer returning compact `Vec<LexicalSeedHit>` (ZERO BTreeMap!).
+pub fn LexicalIndex.score_query_fast(
+    mut idx: LexicalIndex,
+    store: agent_wiki.graph.HypergraphStore,
+    query: str,
+    query_tags: Vec<str>,
+    query_embedding: Option<Vec<f32>>,
+) -> Vec<LexicalSeedHit> {
+    let n = idx.docs.len()
+    if n == 0 { return [] }
+
+    let raw_tids = std.mem.take(mut idx.scratch_raw_tids)
+    raw_tids.clear()
+    let unique_hashes = std.mem.take(mut idx.scratch_q_hashes)
+    unique_hashes.clear()
+    let tok_buf = std.mem.take(mut idx.scratch_tok_buf)
+
+    for_each_token_bytes_with_buf(query, mut tok_buf) { bs =>
+        let h = fnv1a_64_bytes(bs)
+        if !unique_hashes.contains(h) { unique_hashes.push(h) }
+        if idx.term_to_id.lookup_bytes(bs) is .Some(tid) {
+            raw_tids.push(tid.to_u64())
+        }
+    }
+    for tag in query_tags {
+        for_each_token_bytes_with_buf(tag, mut tok_buf) { bs =>
+            let h = fnv1a_64_bytes(bs)
+            if !unique_hashes.contains(h) { unique_hashes.push(h) }
+            if idx.term_to_id.lookup_bytes(bs) is .Some(tid) {
+                raw_tids.push(tid.to_u64())
+            }
+        }
+    }
+
+    if unique_hashes.is_empty() {
+        idx.scratch_raw_tids = move raw_tids
+        idx.scratch_q_hashes = move unique_hashes
+        idx.scratch_tok_buf = move tok_buf
+        return []
+    }
+
+    let unique_q_terms = unique_hashes.len().to_f64()
+    raw_tids.sort()
+    let query_ids = std.mem.take(mut idx.scratch_q_pairs)
+    query_ids.clear()
+    for tid in raw_tids {
+        let ql = query_ids.len()
+        if ql > 0 && query_ids[ql - 1].0 == tid {
+            query_ids[ql - 1] = (tid, query_ids[ql - 1].1 + 1)
+        } else {
+            query_ids.push((tid, 1))
+        }
+    }
+
+    let touched = std.mem.take(mut idx.scratch_touched_list)
+    touched.clear()
+    let bm25_touched = std.mem.take(mut idx.scratch_bm25_list)
+    bm25_touched.clear()
+    let tri_touched = std.mem.take(mut idx.scratch_tri_list)
+    tri_touched.clear()
+    let trig_touched = std.mem.take(mut idx.scratch_trig_list)
+    trig_touched.clear()
+    let dense_touched = std.mem.take(mut idx.scratch_dense_list)
+    dense_touched.clear()
+
+    let n_docs = n.to_f64()
+    let inv_avg_len = 1.0 / std.f64.max(idx.avg_doc_len, 1.0e-9)
+    let one_minus_b = 1.0 - BM25_B
+    let k1_plus_1 = BM25_K1 + 1.0
+
+    // 1. Inverted BM25+ scoring with Block-Max WAND on >= 1024 docs & >= 2 query terms!
+    if idx.doc_count >= 1024 && query_ids.len() >= 2 {
+        let bmw_hits = idx.bmw_top_k_indices(query_ids, 160)
+        for h in bmw_hits {
+            let doc_idx = h.doc_idx
+            idx.scratch_bm25[doc_idx] = h.score
+            idx.scratch_term_hits[doc_idx] = if h.matched > 65535 { 65535 } else { h.matched.to_u16() }
+            bm25_touched.push(doc_idx)
+            if !idx.scratch_touched[doc_idx] {
+                idx.scratch_touched[doc_idx] = true
+                touched.push(doc_idx)
+            }
+        }
+    } else {
+        for qpair in query_ids {
+            let tid = qpair.0
+            let q_count = qpair.1
+            let plen = idx.postings[tid].len()
+            if plen == 0 { continue }
+            let df = plen.to_f64()
+            let idf = std.f64.max(std.f64.ln((n_docs + 1.0) / (df + 0.5)), 0.15)
+            let q_boost = 1.0 + (if q_count > 1 { (q_count - 1).to_f64() * 0.25 } else { 0.0 })
+            let idf_boost = idf * q_boost
+
+            for p in 0..plen {
+                let entry = idx.postings[tid][p]
+                let doc_idx = entry.doc_idx.to_u64()
+                let tf = entry.weight.to_f64()
+                let doc_len = idx.docs[doc_idx].weighted_len
+                let norm = one_minus_b + BM25_B * (doc_len * inv_avg_len)
+                let tf_sat = ((tf * k1_plus_1) / (tf + BM25_K1 * norm)) + BM25_DELTA
+                if idx.scratch_bm25[doc_idx] == 0.0 {
+                    bm25_touched.push(doc_idx)
+                    if !idx.scratch_touched[doc_idx] {
+                        idx.scratch_touched[doc_idx] = true
+                        touched.push(doc_idx)
+                    }
+                }
+                idx.scratch_bm25[doc_idx] += idf_boost * tf_sat
+                let cur_h = idx.scratch_term_hits[doc_idx]
+                if cur_h < 65535 { idx.scratch_term_hits[doc_idx] = cur_h + 1 }
+            }
+        }
+    }
+
+    // 2. Inverted sparse trigram dot-product with stop-trigram DF pruning (zero format! alloc!).
+    let q_trigrams = std.mem.take(mut idx.scratch_q_trigrams)
+    q_trigrams.clear()
+    push_raw_trigrams(query, mut tok_buf, mut q_trigrams)
+    for tag in query_tags { push_raw_trigrams(tag, mut tok_buf, mut q_trigrams) }
+    finalize_trigrams(mut q_trigrams)
+
+    let raw_max_df = (n_docs * 0.22).to_u64()
+    let max_tg_df = if raw_max_df < 80 { 80 } else if raw_max_df > 350 { 350 } else { raw_max_df }
+    for i in 0..q_trigrams.len() {
+        let tg = q_trigrams[i].hash
+        let qw = q_trigrams[i].weight
+        if idx.trigram_postings.get_view(tg) is .Some(plist) {
+            if plist.len() <= max_tg_df {
+                for p in 0..plist.len() {
+                    let entry = plist[p]
+                    let doc_idx = entry.doc_idx.to_u64()
+                    if idx.scratch_tri[doc_idx] == 0.0 { tri_touched.push(doc_idx) }
+                    idx.scratch_tri[doc_idx] += qw * entry.weight.to_f64()
+                }
+            }
+        }
+    }
+    let tri_write: u64 = 0
+    for i in 0..tri_touched.len() {
+        let doc_idx = tri_touched[i]
+        if idx.scratch_tri[doc_idx] > 0.08 {
+            tri_touched[tri_write] = doc_idx
+            tri_write += 1
+            if !idx.scratch_touched[doc_idx] {
+                idx.scratch_touched[doc_idx] = true
+                touched.push(doc_idx)
+            }
+        } else {
+            idx.scratch_tri[doc_idx] = 0.0
+        }
+    }
+    tri_touched.truncate(tri_write)
+
+    // 3. Inverted trigger hits.
+    for qpair in query_ids {
+        let tid = qpair.0
+        let tdocs_len = idx.trigger_postings[tid].len()
+        for p in 0..tdocs_len {
+            let doc_idx = idx.trigger_postings[tid][p].to_u64()
+            if idx.scratch_trig_hits[doc_idx] == 0 { trig_touched.push(doc_idx) }
+            idx.scratch_trig_hits[doc_idx] += 1
+        }
+    }
+    for doc_idx in trig_touched {
+        let denom = idx.docs[doc_idx].trigger_len
+        if denom > 0 {
+            idx.scratch_trig[doc_idx] = std.f64.clamp(idx.scratch_trig_hits[doc_idx].to_f64() / denom.to_f64(), 0.0, 1.0)
+            if !idx.scratch_touched[doc_idx] {
+                idx.scratch_touched[doc_idx] = true
+                touched.push(doc_idx)
+            }
+        }
+        idx.scratch_trig_hits[doc_idx] = 0
+    }
+
+    // 4. Optional external dense vector cosine (AVX2 SIMD!).
+    if query_embedding is .Some(q_emb) {
+        for doc_idx in idx.dense_docs {
+            if store.node_view(idx.docs[doc_idx].id) is .Some(node) {
+                if node.embedding is .Some(n_emb) {
+                    let dsim = dense_cosine_simd(q_emb.view_of(), n_emb.view_of())
+                    if dsim > 0.05 {
+                        idx.scratch_dense[doc_idx] = dsim
+                        dense_touched.push(doc_idx)
+                        if !idx.scratch_touched[doc_idx] {
+                            idx.scratch_touched[doc_idx] = true
+                            touched.push(doc_idx)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if touched.is_empty() {
+        idx.scratch_raw_tids = move raw_tids
+        idx.scratch_q_hashes = move unique_hashes
+        idx.scratch_tok_buf = move tok_buf
+        idx.scratch_q_pairs = move query_ids
+        idx.scratch_q_trigrams = move q_trigrams
+        idx.scratch_touched_list = move touched
+        idx.scratch_bm25_list = move bm25_touched
+        idx.scratch_tri_list = move tri_touched
+        idx.scratch_trig_list = move trig_touched
+        idx.scratch_dense_list = move dense_touched
+        return []
+    }
+
+    let max_bm25: f64 = 1.0e-9
+    for i in bm25_touched {
+        if idx.scratch_bm25[i] > max_bm25 { max_bm25 = idx.scratch_bm25[i] }
+    }
+
+    add_rrf_ranks(mut bm25_touched, idx.scratch_bm25, 1.0, mut idx.scratch_rrf, idx.docs)
+    add_rrf_ranks(mut tri_touched, idx.scratch_tri, 0.65, mut idx.scratch_rrf, idx.docs)
+    let has_dense = !dense_touched.is_empty()
+    if has_dense {
+        add_rrf_ranks(mut dense_touched, idx.scratch_dense, 1.0, mut idx.scratch_rrf, idx.docs)
+    }
+
+    let max_rrf: f64 = 1.0e-9
+    for i in touched {
+        if idx.scratch_rrf[i] > max_rrf { max_rrf = idx.scratch_rrf[i] }
+    }
+
+    let out: Vec<LexicalSeedHit> = Vec.with_capacity(touched.len())
+    for i in touched {
+        let raw_b = idx.scratch_bm25[i]
+        let bm25_n = raw_b / max_bm25
+        let cov = idx.scratch_term_hits[i].to_f64() / unique_q_terms
+        let tri = std.f64.min(idx.scratch_tri[i], 1.0)
+        let den = idx.scratch_dense[i]
+        let trig_hit = idx.scratch_trig[i]
+        let rrf_n = idx.scratch_rrf[i] / max_rrf
+
+        // O(touched) cleanup!
+        idx.scratch_bm25[i] = 0.0
+        idx.scratch_term_hits[i] = 0
+        idx.scratch_tri[i] = 0.0
+        idx.scratch_trig[i] = 0.0
+        idx.scratch_dense[i] = 0.0
+        idx.scratch_rrf[i] = 0.0
+        idx.scratch_touched[i] = false
+
+        let direct = if has_dense {
+            0.42 * bm25_n + 0.18 * tri + 0.30 * den + 0.10 * trig_hit
+        } else {
+            0.58 * bm25_n + 0.28 * tri + 0.14 * trig_hit
+        }
+        let fused = std.f64.clamp(0.72 * direct + 0.28 * rrf_n * std.f64.sqrt(direct), 0.0, 1.0)
+        out.push(LexicalSeedHit {
+            node_id: idx.docs[i].id,
+            signals: SeedSignals {
+                bm25: bm25_n,
+                raw_bm25: raw_b,
+                term_coverage: cov,
+                trigram: tri,
+                dense: den,
+                trigger_hit: trig_hit,
+                fused,
+            },
+        })
+    }
+
+    if out.len() > 96 {
+        out.sort_by { a, b =>
+            if b.signals.fused > a.signals.fused { .Greater }
+            else if b.signals.fused < a.signals.fused { .Less }
+            else if a.node_id.raw < b.node_id.raw { .Less }
+            else if a.node_id.raw > b.node_id.raw { .Greater }
+            else { .Equal }
+        }
+        out.truncate(96)
+    }
+
+    idx.scratch_raw_tids = move raw_tids
+    idx.scratch_q_hashes = move unique_hashes
+    idx.scratch_tok_buf = move tok_buf
+    idx.scratch_q_pairs = move query_ids
+    idx.scratch_q_trigrams = move q_trigrams
+    idx.scratch_touched_list = move touched
+    idx.scratch_bm25_list = move bm25_touched
+    idx.scratch_tri_list = move tri_touched
+    idx.scratch_trig_list = move trig_touched
+    idx.scratch_dense_list = move dense_touched
+    out
+}
+
+/// Score-exact 64-doc `Block-Max WAND` internal hot path using `std.BinaryHeap`.
+priv fn LexicalIndex.bmw_top_k_indices(
+    idx: LexicalIndex,
+    query_ids: Vec<(u64, u64)>,
+    top_k: u64,
+) -> Vec<BmwHeapEntry> {
+    let n_docs = idx.docs.len().to_f64()
+    let cursors: Vec<BmwCursor> = Vec.with_capacity(query_ids.len())
+    for qpair in query_ids {
+        let tid = qpair.0
+        let q_count = qpair.1
+        let plen = idx.postings[tid].len()
+        if plen > 0 {
+            let gmax = idx.term_max_score[tid]
+            let idf = std.f64.max(std.f64.ln((n_docs + 1.0) / (plen.to_f64() + 0.5)), 0.15)
+            let q_boost = 1.0 + (if q_count > 1 { (q_count - 1).to_f64() * 0.25 } else { 0.0 })
+            let first_doc = idx.postings[tid][0].doc_idx.to_u64()
+            cursors.push(BmwCursor {
+                tid,
+                idf,
+                q_boost,
+                max_upper: gmax * q_boost,
+                pos: 0,
+                blk_idx: 0,
+                cur_doc: first_doc,
+            })
+        }
+    }
+    if cursors.is_empty() || top_k == 0 { return [] }
+
+    let heap: std.BinaryHeap<BmwHeapEntry> = std.BinaryHeap.with_capacity(top_k + 1)
+    let threshold: f64 = 0.0
+    let inv_avg_len = 1.0 / std.f64.max(idx.avg_doc_len, 1.0e-9)
+    let one_minus_b = 1.0 - BM25_B
+    let k1_plus_1 = BM25_K1 + 1.0
+    let nc = cursors.len()
+
+    loop () {
+        // Insertion sort tiny cursor list (2..8 elements).
+        for i in 1..nc {
+            let j = i
+            while j > 0 && cursors[j - 1].cur_doc > cursors[j].cur_doc {
+                let tmp = cursors[j - 1]
+                cursors[j - 1] = cursors[j]
+                cursors[j] = tmp
+                j -= 1
+            }
+        }
+        if cursors[0].cur_doc == std.u64.MAX { break }
+
+        let acc_ub: f64 = 0.0
+        let pivot_idx = nc
+        for i in 0..nc {
+            if cursors[i].cur_doc == std.u64.MAX { break }
+            acc_ub += cursors[i].max_upper
+            if acc_ub > threshold {
+                pivot_idx = i
+                break
+            }
+        }
+        if pivot_idx == nc { break }
+        let pivot_doc = cursors[pivot_idx].cur_doc
+
+        // Block-level upper bound check.
+        let blk_ub: f64 = 0.0
+        let min_blk_end: u64 = std.u64.MAX
+        for i in 0..nc {
+            if cursors[i].cur_doc > pivot_doc { break }
+            let tid = cursors[i].tid
+            let b = cursors[i].blk_idx
+            let blen = idx.block_max[tid].len()
+            while b < blen && idx.block_max[tid][b].max_doc_idx < pivot_doc { b += 1 }
+            if b < blen {
+                let blk = idx.block_max[tid][b]
+                blk_ub += blk.max_score * cursors[i].q_boost
+                if blk.max_doc_idx < min_blk_end { min_blk_end = blk.max_doc_idx }
+            }
+        }
+
+        if blk_ub <= threshold {
+            let cand_a = if min_blk_end < std.u64.MAX { min_blk_end + 1 } else { std.u64.MAX }
+            let cand_b = pivot_doc + 1
+            let next_doc = if cand_a > cand_b { cand_a } else { cand_b }
+            for i in 0..nc {
+                if cursors[i].cur_doc < next_doc {
+                    let c = cursors[i]
+                    advance_cursor(idx, mut c, next_doc)
+                    cursors[i] = c
+                }
+            }
+            continue
+        }
+
+        if cursors[0].cur_doc == pivot_doc {
+            let score: f64 = 0.0
+            let matched: u64 = 0
+            let doc_len = idx.docs[pivot_doc].weighted_len
+            let k1_norm = BM25_K1 * (one_minus_b + BM25_B * (doc_len * inv_avg_len))
+            for i in 0..nc {
+                if cursors[i].cur_doc == pivot_doc {
+                    let tid = cursors[i].tid
+                    let pos = cursors[i].pos
+                    let tf = idx.postings[tid][pos].weight.to_f64()
+                    let tf_sat = ((tf * k1_plus_1) / (tf + k1_norm)) + BM25_DELTA
+                    score += cursors[i].idf * tf_sat * cursors[i].q_boost
+                    matched += 1
+                    let npos = pos + 1
+                    cursors[i].pos = npos
+                    let plen = idx.postings[tid].len()
+                    if npos >= plen {
+                        cursors[i].cur_doc = std.u64.MAX
+                    } else {
+                        cursors[i].cur_doc = idx.postings[tid][npos].doc_idx.to_u64()
+                        let blen = idx.block_max[tid].len()
+                        while cursors[i].blk_idx < blen && npos >= idx.block_max[tid][cursors[i].blk_idx].end {
+                            cursors[i].blk_idx += 1
+                        }
+                    }
+                } else if cursors[i].cur_doc > pivot_doc {
+                    break
+                }
+            }
+            if heap.len() < top_k {
+                heap.push(BmwHeapEntry { doc_idx: pivot_doc, node_id: idx.docs[pivot_doc].id, score, matched })
+                if heap.len() == top_k {
+                    if heap.peek_view() is .Some(top) { threshold = top.score }
+                }
+            } else if score > threshold {
+                let _ = heap.replace_top(BmwHeapEntry { doc_idx: pivot_doc, node_id: idx.docs[pivot_doc].id, score, matched })
+                if heap.peek_view() is .Some(top) { threshold = top.score }
+            }
+        } else {
+            // Advance ALL cursors strictly before pivot_doc in ONE shot (score-exact: sum of max_upper[0..pivot_idx] <= threshold!).
+            for i in 0..pivot_idx {
+                let c = cursors[i]
+                advance_cursor(idx, mut c, pivot_doc)
+                cursors[i] = c
+            }
+        }
+    }
+
+    heap.into_vec()
+}
+
+priv fn advance_cursor(idx: LexicalIndex, mut c: BmwCursor, target_doc: u64) {
+    let tid = c.tid
+    let blen = idx.block_max[tid].len()
+    while c.blk_idx < blen && idx.block_max[tid][c.blk_idx].max_doc_idx < target_doc {
+        c.blk_idx += 1
+    }
+    if c.blk_idx >= blen {
+        c.pos = idx.postings[tid].len()
+        c.cur_doc = std.u64.MAX
+        return
+    }
+    let blk = idx.block_max[tid][c.blk_idx]
+    let lo = if c.pos > blk.start { c.pos } else { blk.start }
+    let hi = blk.end
+    // Binary search inside the 64-doc block.
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if idx.postings[tid][mid].doc_idx.to_u64() < target_doc {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    c.pos = lo
+    if c.pos >= blk.end { c.blk_idx += 1 }
+    if c.pos >= idx.postings[tid].len() {
+        c.cur_doc = std.u64.MAX
+    } else {
+        c.cur_doc = idx.postings[tid][c.pos].doc_idx.to_u64()
+    }
+}
+
+priv fn add_rrf_ranks(
+    mut indices: Vec<u64>,
+    scores: Vec<f64>,
+    weight: f64,
+    mut rrf_arr: Vec<f64>,
+    docs: Vec<IndexedDoc>,
+) {
+    if indices.is_empty() { return }
+    indices.sort_by { a, b =>
+        let sa = scores[a]
+        let sb = scores[b]
+        if sb > sa { .Greater }
+        else if sb < sa { .Less }
+        else if docs[a].id.raw < docs[b].id.raw { .Less }
+        else if docs[a].id.raw > docs[b].id.raw { .Greater }
+        else { .Equal }
+    }
+    let lim = if indices.len() > 128 { 128 } else { indices.len() }
+    for rank in 0..lim {
+        let doc_idx = indices[rank]
+        rrf_arr[doc_idx] += weight / (RRF_K + (rank + 1).to_f64())
+    }
+}
+
+/// Hardware AVX2 FMA SIMD dense cosine similarity (`f32x8`).
+pub fn dense_cosine_simd(a: [f32], b: [f32]) -> f64 {
+    let n = a.len()
+    if n == 0 || n != b.len() { return 0.0 }
+    let vdot = std.simd.f32x8.splat(0.0)
+    let vna = std.simd.f32x8.splat(0.0)
+    let vnb = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= n {
+        let va = std.simd.f32x8.load_slice(a, i)
+        let vb = std.simd.f32x8.load_slice(b, i)
+        vdot = std.simd.f32x8.fma(va, vb, vdot)
+        vna = std.simd.f32x8.fma(va, va, vna)
+        vnb = std.simd.f32x8.fma(vb, vb, vnb)
+        i += 8
+    }
+    let dot = std.simd.f32x8.reduce_add(vdot).to_f64()
+    let na = std.simd.f32x8.reduce_add(vna).to_f64()
+    let nb = std.simd.f32x8.reduce_add(vnb).to_f64()
+    while i < n {
+        let xf = a[i].to_f64()
+        let yf = b[i].to_f64()
+        dot += xf * yf
+        na += xf * xf
+        nb += yf * yf
+        i += 1
+    }
+    let denom = std.f64.sqrt(na * nb)
+    if denom <= 1.0e-12 { 0.0 } else { std.f64.clamp(dot / denom, 0.0, 1.0) }
+}
+
+test "incremental interned lexical sync matches full rebuild and skips non-node writes" {
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let ids: Vec<agent_wiki.model.NodeId> = []
+    for i in 0..300u64 {
+        let id = store.insert_raw_node(agent_wiki.model.NodeDraft.new(
+            .Fact,
+            "Shard Node #$i",
+            "Distributed Raft consensus shard $i stores WAL frames.",
+            now,
+        ))
+        ids.push(id)
+    }
+
+    let inc = LexicalIndex.new()
+    inc.sync(store)
+    assert inc.sync_stats().0 == 0 && inc.sync_stats().1 == 1
+    assert inc.vocab_size() > 5
+
+    // Non-node mutation -> O(1) skip!
+    let _ = store.add_directed_edge(
+        .WikiLink,
+        "link",
+        agent_wiki.model.Participant.new(ids[0], .Subject),
+        agent_wiki.model.Participant.new(ids[1], .Object),
+        1.0,
+        now,
+    )?
+    inc.sync(store)
+    assert inc.sync_stats().0 == 1 && inc.sync_stats().1 == 1
+
+    // Append 1 new node -> O(delta) append!
+    let needle_id = store.insert_raw_node(agent_wiki.model.NodeDraft.new(
+        .Fact,
+        "Quorum Lease Expiry",
+        "BGP route flap triggered quorum lease expiry on shard 999.",
+        agent_wiki.model.Timestamp.new(120),
+    ))
+    inc.sync(store)
+    assert inc.sync_stats().0 == 2 && inc.sync_stats().1 == 1
+
+    let fresh = LexicalIndex.new()
+    fresh.sync(store)
+    let s_inc = inc.score_query_fast(store, "BGP route flap quorum lease expiry", [], .None)
+    let s_full = fresh.score_query_fast(store, "BGP route flap quorum lease expiry", [], .None)
+    let bm_inc: f64 = 0.0
+    let bm_full: f64 = 0.0
+    for h in s_inc { if h.node_id == needle_id { bm_inc = h.signals.raw_bm25 } }
+    for h in s_full { if h.node_id == needle_id { bm_full = h.signals.raw_bm25 } }
+    assert bm_inc > 5.0 && std.f64.abs(bm_inc - bm_full) < 1.0e-6
+}

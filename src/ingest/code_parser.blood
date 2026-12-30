@@ -1,0 +1,214 @@
+namespace agent_wiki.ingest
+
+/// Extracted public source-code symbol with exact `file:line` citation and rich signature/body.
+pub struct CodeSymbol {
+    pub name: str
+    pub kind_label: str
+    pub line: u64
+    pub signature: str
+    pub doc_comment: str
+}
+
+pub struct ParsedCodeFile {
+    pub module_name: str
+    pub language: str
+    pub module_doc: str
+    pub imports: Vec<str>
+    pub symbols: Vec<CodeSymbol>
+    pub complexity: u32
+}
+
+pub fn is_supported_code_file(rel_path: str) -> bool {
+    let l = std.text.ascii_lower_str(rel_path)
+    l.ends_with(".rs") || l.ends_with(".blood") || l.ends_with(".ts") || l.ends_with(".tsx")
+        || l.ends_with(".js") || l.ends_with(".jsx") || l.ends_with(".py") || l.ends_with(".go")
+        || l.ends_with("/cargo.toml") || l == "cargo.toml"
+        || l.ends_with("/package.json") || l == "package.json"
+        || l.ends_with("/package.blood") || l == "package.blood"
+}
+
+/// Fast zero-regex polyglot symbol, doc-comment, import, and complexity extractor (Rust, Blood, TS/JS, Python, Go).
+pub fn parse_code_file(rel_path: str, raw: str) -> ParsedCodeFile {
+    let l = std.text.ascii_lower_str(rel_path)
+    let lang = if l.ends_with(".rs") { "rust" }
+        else if l.ends_with(".blood") { "blood" }
+        else if l.ends_with(".ts") || l.ends_with(".tsx") { "typescript" }
+        else if l.ends_with(".js") || l.ends_with(".jsx") { "javascript" }
+        else if l.ends_with(".py") { "python" }
+        else if l.ends_with(".go") { "go" }
+        else { "manifest" }
+
+    let mod_name = derive_module_name(rel_path)
+    let imports: Vec<str> = []
+    let symbols: Vec<CodeSymbol> = []
+    let mod_doc = std.text.Builder.new()
+    let pending_doc = std.text.Builder.new()
+    let complexity: u32 = 1
+
+    let lines = raw.lines()
+    for idx in 0..lines.len() {
+        let line_no = idx + 1
+        let t = lines[idx].trim()
+        if t.is_empty() {
+            pending_doc.clear()
+            continue
+        }
+        // Lightweight cyclomatic complexity counter.
+        if t.starts_with("if ") || t.starts_with("else if ") || t.starts_with("while ")
+            || t.starts_with("for ") || t.starts_with("match ") || t.starts_with("switch ")
+        {
+            complexity += 1
+        }
+        // Module-level & item-level doc comments.
+        if t.starts_with("//!") {
+            let v: view str = t[3..t.len()]
+            if !mod_doc.is_empty() { mod_doc.push_str(" ") }
+            mod_doc.push_str(std.text.Builder.from_str(v).finish().trim())
+            continue
+        }
+        if t.starts_with("///") {
+            let v: view str = t[3..t.len()]
+            if !pending_doc.is_empty() { pending_doc.push_str(" ") }
+            pending_doc.push_str(std.text.Builder.from_str(v).finish().trim())
+            continue
+        }
+        if (lang == "typescript" || lang == "javascript") && t.starts_with("//") {
+            let v: view str = t[2..t.len()]
+            if !pending_doc.is_empty() { pending_doc.push_str(" ") }
+            pending_doc.push_str(std.text.Builder.from_str(v).finish().trim())
+            continue
+        }
+        if lang == "python" && (t.starts_with("\"\"\"") || t.starts_with("# ")) {
+            let clean = t.replace("\"\"\"", "").trim()
+            if mod_doc.is_empty() && line_no <= 3 { mod_doc.push_str(clean) }
+            continue
+        }
+
+        // Imports
+        if (lang == "rust" || lang == "blood") && t.starts_with("use ") {
+            let clean = t.replace("use ", "").replace(";", "").trim()
+            if !clean.is_empty() && !imports.contains(clean) { imports.push(move clean) }
+            pending_doc.clear()
+            continue
+        }
+        if (lang == "typescript" || lang == "javascript") && t.starts_with("import ") {
+            if (try t.find("from ")) is .Ok(fp) {
+                let v: view str = t[(fp + 5)..t.len()]
+                let target = std.text.Builder.from_str(v).finish().replace("'", "").replace("\"", "").replace(";", "").trim()
+                if !target.is_empty() && !imports.contains(target) { imports.push(move target) }
+            }
+            pending_doc.clear()
+            continue
+        }
+        if lang == "python" && (t.starts_with("import ") || t.starts_with("from ")) {
+            imports.push(t.clone())
+            pending_doc.clear()
+            continue
+        }
+
+        // Public symbols across Rust / Blood / TS / JS / Python / Go
+        let sym_opt = extract_symbol_line(lang, t, line_no, pending_doc.to_str())
+        if sym_opt is .Some(sym) {
+            symbols.push(move sym)
+        }
+        pending_doc.clear()
+    }
+
+    ParsedCodeFile {
+        module_name: mod_name,
+        language: lang,
+        module_doc: mod_doc.finish(),
+        imports,
+        symbols,
+        complexity,
+    }
+}
+
+priv fn extract_symbol_line(lang: str, t: str, line_no: u64, doc: str) -> Option<CodeSymbol> {
+    if lang == "rust" || lang == "blood" {
+        let prefixes: [(str, str); 6] = [
+            ("pub fn ", "fn"),
+            ("pub async fn ", "fn"),
+            ("pub struct ", "struct"),
+            ("pub enum ", "enum"),
+            ("pub trait ", "trait"),
+            ("pub const ", "const"),
+        ]
+        for pair in prefixes {
+            if t.starts_with(pair.0) {
+                let rest_v: view str = t[pair.0.len()..t.len()]
+                let name = read_ident(std.text.Builder.from_str(rest_v).finish())
+                if !name.is_empty() {
+                    return .Some(CodeSymbol { name, kind_label: pair.1.clone(), line: line_no, signature: t.clone(), doc_comment: doc.clone() })
+                }
+            }
+        }
+    } else if lang == "typescript" || lang == "javascript" {
+        let prefixes: [(str, str); 5] = [
+            ("export async function ", "fn"),
+            ("export function ", "fn"),
+            ("export class ", "class"),
+            ("export interface ", "interface"),
+            ("export const ", "const"),
+        ]
+        for pair in prefixes {
+            if t.starts_with(pair.0) {
+                let rest_v: view str = t[pair.0.len()..t.len()]
+                let name = read_ident(std.text.Builder.from_str(rest_v).finish())
+                if !name.is_empty() {
+                    return .Some(CodeSymbol { name, kind_label: pair.1.clone(), line: line_no, signature: t.clone(), doc_comment: doc.clone() })
+                }
+            }
+        }
+    } else if lang == "python" {
+        if t.starts_with("def ") && !t.starts_with("def _") {
+            let v: view str = t[4..t.len()]
+            let name = read_ident(std.text.Builder.from_str(v).finish())
+            if !name.is_empty() {
+                return .Some(CodeSymbol { name, kind_label: "fn", line: line_no, signature: t.clone(), doc_comment: doc.clone() })
+            }
+        } else if t.starts_with("class ") {
+            let v: view str = t[6..t.len()]
+            let name = read_ident(std.text.Builder.from_str(v).finish())
+            if !name.is_empty() {
+                return .Some(CodeSymbol { name, kind_label: "class", line: line_no, signature: t.clone(), doc_comment: doc.clone() })
+            }
+        }
+    } else if lang == "go" {
+        if t.starts_with("func ") {
+            let v: view str = t[5..t.len()]
+            let name = read_ident(std.text.Builder.from_str(v).finish())
+            if !name.is_empty() && std.text.is_ascii_upper(name.byte(0)) {
+                return .Some(CodeSymbol { name, kind_label: "fn", line: line_no, signature: t.clone(), doc_comment: doc.clone() })
+            }
+        }
+    }
+    .None
+}
+
+priv fn read_ident(s: str) -> str {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '.' { i += 1 } else { break }
+    }
+    let v: view str = s[0..i]
+    std.text.Builder.from_str(v).finish()
+}
+
+priv fn derive_module_name(rel_path: str) -> str {
+    let p = rel_path.clone()
+    if p.starts_with("src/") {
+        let v: view str = p[4..p.len()]
+        p = std.text.Builder.from_str(v).finish()
+    }
+    let exts: [str; 7] = [".rs", ".blood", ".tsx", ".ts", ".jsx", ".js", ".py"]
+    for ex in exts {
+        if p.ends_with(ex) && p.len() > ex.len() {
+            let v: view str = p[0..(p.len() - ex.len())]
+            p = std.text.Builder.from_str(v).finish()
+            break
+        }
+    }
+    p.replace("/", "::")
+}

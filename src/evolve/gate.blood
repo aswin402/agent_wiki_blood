@@ -1,0 +1,254 @@
+namespace agent_wiki.evolve
+
+/// A single replay verification case used for held-out validation gates and meta-tuning.
+pub struct ReplayCase {
+    pub query: str
+    pub context_tags: Vec<str>
+    pub expected_nodes: Vec<agent_wiki.model.NodeId>
+    pub forbidden_nodes: Vec<agent_wiki.model.NodeId>
+    pub temporal: agent_wiki.model.TemporalQuery
+}
+
+pub struct ReplayMetrics {
+    pub recall_at_5: f64
+    pub mrr: f64
+    pub clean_rate: f64
+    pub composite: f64
+    pub passed_cases: Vec<bool>
+}
+
+@derive(Copy, Eq, Show)
+pub struct GateDecision {
+    pub candidate_id: agent_wiki.model.NodeId
+    pub promoted: bool
+    pub delta_composite: f64
+    pub regressions: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct MetaTuneReport {
+    pub accepted: bool
+    pub before_held_out: f64
+    pub after_held_out: f64
+    pub trials_evaluated: u64
+    pub final_weights: agent_wiki.retrieval.RetrievalWeights
+}
+
+/// Evaluates `engine` on a suite of `ReplayCase`s.
+pub fn evaluate_replay(
+    store: agent_wiki.graph.HypergraphStore,
+    mut engine: agent_wiki.retrieval.RetrievalEngine,
+    cases: Vec<ReplayCase>,
+) -> ReplayMetrics {
+    if cases.is_empty() {
+        return ReplayMetrics { recall_at_5: 0.0, mrr: 0.0, clean_rate: 1.0, composite: 0.0, passed_cases: [] }
+    }
+    let recall_sum: f64 = 0.0
+    let mrr_sum: f64 = 0.0
+    let clean_sum: f64 = 0.0
+    let passed_cases: Vec<bool> = Vec.with_capacity(cases.len())
+
+    for c in cases {
+        let req = agent_wiki.retrieval.QueryRequest.current(c.query, c.temporal.reference_time())
+            .with_tags(c.context_tags.clone())
+            .with_temporal(c.temporal)
+            .with_routing(.Exploit)
+            .with_top_k(10)
+        let res = engine.search(store, req)
+
+        let top5_lim = if res.ranked.len() > 5 { 5 } else { res.ranked.len() }
+        let top3_lim = if res.ranked.len() > 3 { 3 } else { res.ranked.len() }
+        let hits: u64 = 0
+        for eid in c.expected_nodes {
+            for i in 0..top5_lim {
+                if res.ranked[i].node_id == eid { hits += 1; break }
+            }
+        }
+        let recall = if c.expected_nodes.is_empty() { 1.0 } else { hits.to_f64() / c.expected_nodes.len().to_f64() }
+
+        let rr: f64 = 0.0
+        for i in 0..res.ranked.len() {
+            if c.expected_nodes.contains(res.ranked[i].node_id) {
+                rr = 1.0 / (i + 1).to_f64()
+                break
+            }
+        }
+
+        let leaked = false
+        for fid in c.forbidden_nodes {
+            for i in 0..top3_lim {
+                if res.ranked[i].node_id == fid { leaked = true; break }
+            }
+            if leaked { break }
+        }
+        let clean = if leaked { 0.0 } else { 1.0 }
+        recall_sum += recall
+        mrr_sum += rr
+        clean_sum += clean
+        passed_cases.push(recall >= 0.5 && !leaked)
+    }
+
+    let n = cases.len().to_f64()
+    let recall_at_5 = recall_sum / n
+    let mrr = mrr_sum / n
+    let clean_rate = clean_sum / n
+    let composite = 0.45 * recall_at_5 + 0.35 * mrr + 0.20 * clean_rate
+    ReplayMetrics { recall_at_5, mrr, clean_rate, composite, passed_cases }
+}
+
+/// Validates staged `Candidate` nodes against held-out replay cases under strict Pareto non-regression.
+pub fn validate_and_promote_candidates(
+    mut store: agent_wiki.graph.HypergraphStore,
+    mut engine: agent_wiki.retrieval.RetrievalEngine,
+    held_out: Vec<ReplayCase>,
+) -> Vec<GateDecision> {
+    let candidates: Vec<agent_wiki.model.NodeId> = []
+    for n in store.nodes {
+        if n.status == .Candidate { candidates.push(n.id) }
+    }
+    let decisions: Vec<GateDecision> = Vec.with_capacity(candidates.len())
+    for cid in candidates {
+        let baseline = evaluate_replay(store, mut engine, held_out)
+        let _ = store.with_node_mut(cid) { mut n => n.status = .Active }
+        let trial = evaluate_replay(store, mut engine, held_out)
+        let regressions: u64 = 0
+        for i in 0..baseline.passed_cases.len() {
+            if baseline.passed_cases[i] && !trial.passed_cases[i] { regressions += 1 }
+        }
+        let delta = trial.composite - baseline.composite
+        let promoted = regressions == 0 && delta >= -1.0e-6
+        if !promoted {
+            let _ = store.with_node_mut(cid) { mut n => n.status = .Candidate }
+        }
+        decisions.push(GateDecision { candidate_id: cid, promoted, delta_composite: delta, regressions })
+    }
+    decisions
+}
+
+/// Bilevel meta-optimization over `RetrievalWeights` using deterministic coordinate ascent.
+pub fn meta_tune_weights(
+    store: agent_wiki.graph.HypergraphStore,
+    mut engine: agent_wiki.retrieval.RetrievalEngine,
+    train_cases: Vec<ReplayCase>,
+    held_out_cases: Vec<ReplayCase>,
+) -> MetaTuneReport {
+    let orig_w = engine.weights
+    let baseline_held = evaluate_replay(store, mut engine, held_out_cases)
+    let best_w = orig_w
+    let best_train = evaluate_replay(store, mut engine, train_cases).composite
+    let trials: u64 = 1
+
+    let grid: Vec<agent_wiki.retrieval.RetrievalWeights> = []
+    let lp: [(f64, f64); 4] = [(0.32, 0.46), (0.48, 0.30), (0.38, 0.42), (0.28, 0.50)]
+    for pair in lp {
+        grid.push(agent_wiki.retrieval.RetrievalWeights { w_lexical: pair.0, w_ppr: pair.1, ..orig_w })
+    }
+    let alphas: [f64; 3] = [0.62, 0.78, 0.85]
+    for a in alphas {
+        let p = agent_wiki.retrieval.HypergraphPprConfig { alpha: a, ..orig_w.ppr }
+        grid.push(agent_wiki.retrieval.RetrievalWeights { ppr: p, ..orig_w })
+    }
+    let hubs: [f64; 3] = [0.15, 0.40, 0.55]
+    for h in hubs {
+        let p = agent_wiki.retrieval.HypergraphPprConfig { hub_dampening: h, ..orig_w.ppr }
+        grid.push(agent_wiki.retrieval.RetrievalWeights { ppr: p, ..orig_w })
+    }
+    let bs: [f64; 3] = [0.40, 0.68, 0.78]
+    for b in bs {
+        grid.push(agent_wiki.retrieval.RetrievalWeights { w_bandit: b, ..orig_w })
+    }
+
+    for tw in grid {
+        engine.weights = tw
+        let sc = evaluate_replay(store, mut engine, train_cases).composite
+        trials += 1
+        if sc > best_train + 1.0e-6 {
+            best_train = sc
+            best_w = tw
+        }
+    }
+
+    let r2_a: [f64; 3] = [0.70, 0.80, 0.86]
+    let r2_p: [f64; 3] = [0.36, 0.44, 0.50]
+    for a in r2_a {
+        for wp in r2_p {
+            let p = agent_wiki.retrieval.HypergraphPprConfig { alpha: a, ..best_w.ppr }
+            let tw = agent_wiki.retrieval.RetrievalWeights {
+                w_ppr: wp,
+                w_lexical: std.f64.max(0.78 - wp, 0.20),
+                ppr: p,
+                ..best_w
+            }
+            engine.weights = tw
+            let sc = evaluate_replay(store, mut engine, train_cases).composite
+            trials += 1
+            if sc > best_train + 1.0e-6 {
+                best_train = sc
+                best_w = tw
+            }
+        }
+    }
+
+    engine.weights = best_w
+    let tuned_held = evaluate_replay(store, mut engine, held_out_cases)
+    let regressions: u64 = 0
+    for i in 0..baseline_held.passed_cases.len() {
+        if baseline_held.passed_cases[i] && !tuned_held.passed_cases[i] { regressions += 1 }
+    }
+    let accepted = regressions == 0 && tuned_held.composite > baseline_held.composite + 1.0e-5
+    if !accepted { engine.weights = orig_w }
+    MetaTuneReport {
+        accepted,
+        before_held_out: baseline_held.composite,
+        after_held_out: if accepted { tuned_held.composite } else { baseline_held.composite },
+        trials_evaluated: trials,
+        final_weights: engine.weights,
+    }
+}
+
+test "dream cycle merges duplicates prunes broken skill and induces MDL workflow" {
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let _ = store.insert_raw_node(agent_wiki.model.NodeDraft.new(
+        .Fact, "Redis Timeout Fix", "Increase redis pool timeout to 5000ms during peak traffic spikes.", now,
+    ))
+    let _ = store.insert_raw_node(agent_wiki.model.NodeDraft.new(
+        .Fact, "Redis Timeout Fix Copy", "Increase redis pool timeout to 5000ms during peak traffic spikes.", now,
+    ))
+    let bad = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Skill, "Broken Skill", "Never works", now))
+    for i in 0..6u64 {
+        let _ = record_episode_feedback(mut store, EpisodeFeedback {
+            timestamp: agent_wiki.model.Timestamp.new(101 + i),
+            query: "deploy service",
+            context_tags: ["deploy"],
+            retrieved_nodes: [bad],
+            useful_nodes: [],
+            action_sequence: ["lint", "test", "deploy"],
+            invoked_procedures: [bad],
+            outcome: .Failure,
+            efficiency: 0.3,
+            error_note: .None,
+            failure_context_nodes: [],
+        })?
+    }
+    for i in 0..4u64 {
+        let _ = record_episode_feedback(mut store, EpisodeFeedback {
+            timestamp: agent_wiki.model.Timestamp.new(110 + i),
+            query: "release build",
+            context_tags: ["release"],
+            retrieved_nodes: [],
+            useful_nodes: [],
+            action_sequence: ["check_schema", "run_migrations", "smoke_test"],
+            invoked_procedures: [],
+            outcome: .Success,
+            efficiency: 0.95,
+            error_note: .None,
+            failure_context_nodes: [],
+        })?
+    }
+    let rep = run_dream_cycle(mut store, agent_wiki.model.Timestamp.new(120), DreamConfig.default_new())
+    assert rep.duplicates_merged == 1
+    assert rep.archived_procedures.len() == 1 && rep.archived_procedures[0] == bad
+    assert rep.induced_workflows.len() == 1
+    assert rep.induced_workflows[0].steps.len() == 3
+}

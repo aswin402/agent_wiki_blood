@@ -1,0 +1,474 @@
+namespace agent_wiki.graph
+
+const EPISTEMIC_DOMINANCE_MARGIN: f64 = 0.10
+const ANTI_POISON_TRUST_GAP: u8 = 2
+
+/// Classification of the formal AGM belief operation performed during `retain_node`.
+@derive(Copy, Eq, Show)
+pub enum RetainAction {
+    Expanded
+    Corroborated
+    UpdatedTemporal
+    RevisedOverride
+    QuarantinedDisputed
+    FlaggedConflict
+    BlockedImmutable
+}
+
+/// Explicit unresolved epistemic conflict surfaced to the agent harness.
+@derive(Eq, Show)
+pub struct ConflictAlert {
+    pub slot_id: str
+    pub existing_node: agent_wiki.model.NodeId
+    pub incoming_node: agent_wiki.model.NodeId
+    pub conflict_score: f64
+    pub summary: str
+}
+
+/// Result returned by `retain_node`.
+@derive(Eq, Show)
+pub struct RetainOutcome {
+    pub node_id: agent_wiki.model.NodeId
+    pub action: RetainAction
+    pub superseded_nodes: Vec<agent_wiki.model.NodeId>
+    pub conflict: Option<ConflictAlert>
+}
+
+/// Propagates AGM supersession downstream (`StateMem`-style) along dependent edges,
+/// shifting 35% of dependent belief mass into epistemic uncertainty until re-verified.
+pub fn propagate_supersession_dependencies(
+    mut store: HypergraphStore,
+    old_id: agent_wiki.model.NodeId,
+    new_id: agent_wiki.model.NodeId,
+    max_depth: u64,
+) -> u64 {
+    let visited: Set<agent_wiki.model.NodeId> = Set.new()
+    let _ = visited.insert(old_id)
+    let _ = visited.insert(new_id)
+    let q_nodes: Vec<agent_wiki.model.NodeId> = [old_id]
+    let q_depth: Vec<u64> = [0]
+    let head: u64 = 0
+    let marked: u64 = 0
+
+    while head < q_nodes.len() {
+        let cur = q_nodes[head]
+        let depth = q_depth[head]
+        head += 1
+        if depth >= max_depth { continue }
+        let inc = if store.has_node(cur) { store.incidence[cur.slot()].clone() } else { [] }
+        for eid in inc {
+            let neighbors: Vec<agent_wiki.model.NodeId> = []
+            if store.edge_view(eid) is .Some(e) {
+                let open = e.temporal.valid_to is .None && e.temporal.tx_to is .None
+                if open && (e.kind is .Supports | .Evidence | .SkillRequires | .FactRelation | .WorkflowStep) {
+                    for p in e.participants {
+                        if p.node != cur { neighbors.push(p.node) }
+                    }
+                }
+            }
+            for nb in neighbors {
+                if !visited.insert(nb) { continue }
+                let eligible = if store.node_view(nb) is .Some(n) {
+                    n.status == .Active && !n.immutable && !n.tags.contains("__nodeset__")
+                } else {
+                    false
+                }
+                if eligible {
+                    let _ = store.with_node_mut(nb) { mut n =>
+                        n.extra_frontmatter.insert("needs_reverification", "true")
+                        n.extra_frontmatter.insert("stale_dependency", old_id.label())
+                        n.extra_frontmatter.insert("superseded_by_ref", new_id.label())
+                        let shift = 0.35 * n.opinion.belief
+                        let new_b = std.f64.max(n.opinion.belief - shift, 0.05)
+                        let new_u = std.f64.min(n.opinion.uncertainty + shift, 0.95 - n.opinion.disbelief)
+                        n.opinion = agent_wiki.model.Opinion.new(new_b, n.opinion.disbelief, new_u, n.opinion.base_rate)
+                    }
+                    marked += 1
+                    q_nodes.push(nb)
+                    q_depth.push(depth + 1)
+                }
+            }
+        }
+    }
+    marked
+}
+
+/// Retains a node using formal bi-temporal AGM belief revision and Jøsang Subjective Logic.
+pub fn retain_node(mut store: HypergraphStore, move draft: agent_wiki.model.NodeDraft) -> RetainOutcome fails { agent_wiki.WikiError } {
+    let .Some(incoming_claim) = draft.claim_key.clone() else {
+        let id = store.insert_raw_node(move draft)
+        return RetainOutcome { node_id: id, action: .Expanded, superseded_nodes: [], conflict: .None }
+    }
+
+    let slot_id = incoming_claim.slot_id()
+    let incoming_opinion = agent_wiki.model.Opinion.from_source(draft.source_trust, draft.confidence)
+    let incoming_temporal = agent_wiki.model.BiTemporal.new(draft.valid_from, draft.tx_time)
+
+    let all_in_slot = store.facts_in_slot(slot_id)
+    let existing_ids: Vec<agent_wiki.model.NodeId> = []
+    for eid in all_in_slot {
+        if store.node_view(eid) is .Some(n) {
+            if n.status == .Active && n.temporal.tx_to is .None {
+                existing_ids.push(eid)
+            }
+        }
+    }
+
+    if existing_ids.is_empty() {
+        let id = store.insert_raw_node(move draft)
+        return RetainOutcome { node_id: id, action: .Expanded, superseded_nodes: [], conflict: .None }
+    }
+
+    // Step 1: Exact corroboration -> Cumulative Belief Fusion (omega_1 (+) omega_2).
+    for eid in existing_ids {
+        let same_and_overlaps = if store.node_view(eid) is .Some(existing) {
+            let corr = if existing.claim_key is .Some(c) { c.corroborates(incoming_claim) } else { false }
+            corr && existing.temporal.valid_overlaps(incoming_temporal)
+        } else {
+            false
+        }
+        if same_and_overlaps {
+            let new_trust = draft.source_trust
+            let tx_time = draft.tx_time
+            let _ = store.with_node_mut(eid) { mut ex =>
+                ex.opinion = ex.opinion.cumulative_fuse(incoming_opinion)
+                ex.actr.record_access(tx_time)
+                if new_trust.authority_rank() > ex.source_trust.authority_rank() {
+                    ex.source_trust = new_trust
+                }
+                ex.version += 1
+            }
+            return RetainOutcome { node_id: eid, action: .Corroborated, superseded_nodes: [], conflict: .None }
+        }
+    }
+
+    // Step 1B: Hard `immutable` protection.
+    for eid in existing_ids {
+        if store.node_view(eid) is .Some(ex) {
+            if ex.immutable {
+                let old_val = if ex.claim_key is .Some(c) { c.value.clone() } else { "" }
+                let cscore = ex.opinion.opposition_conflict(incoming_opinion)
+                return RetainOutcome {
+                    node_id: eid,
+                    action: .BlockedImmutable,
+                    superseded_nodes: [],
+                    conflict: .Some(ConflictAlert {
+                        slot_id,
+                        existing_node: eid,
+                        incoming_node: eid,
+                        conflict_score: cscore,
+                        summary: "blocked overwrite of immutable node `${eid.label()}` ('$old_val' vs '${incoming_claim.value}')",
+                    }),
+                }
+            }
+        }
+    }
+
+    // Step 2: Conflicting values in same slot — Belief Update vs Belief Revision.
+    let superseded_nodes: Vec<agent_wiki.model.NodeId> = []
+    let quarantined = false
+    let has_flag = false
+    let flag_existing = agent_wiki.model.NodeId.new(0)
+    let flag_score: f64 = 0.0
+    let flag_summary = ""
+    let is_temporal_update = false
+
+    for eid in existing_ids {
+        let .Some(ex) = store.node_view(eid) else { continue }
+        let old_temporal = ex.temporal
+        let old_opinion = ex.opinion
+        let old_trust = ex.source_trust
+        let old_val = if ex.claim_key is .Some(c) { c.value.clone() } else { "" }
+
+        // Case A: World-state temporal progression (`new.valid_from > old.valid_from`).
+        if draft.valid_from.raw > old_temporal.valid_from.raw && old_temporal.valid_to is .None {
+            let old_rank = old_trust.authority_rank()
+            let new_rank = draft.source_trust.authority_rank()
+            let trust_gap: u8 = if old_rank >= new_rank { old_rank - new_rank } else { 0 }
+            if trust_gap >= ANTI_POISON_TRUST_GAP
+                && old_opinion.epistemic_strength() > incoming_opinion.epistemic_strength() + 0.25
+            {
+                quarantined = true
+                has_flag = true
+                flag_existing = eid
+                flag_score = old_opinion.opposition_conflict(incoming_opinion)
+                flag_summary = "$slot_id: low-trust '${incoming_claim.value}' quarantined against verified '$old_val'"
+                continue
+            }
+            let vf = draft.valid_from
+            let _ = store.with_node_mut(eid) { mut old_n =>
+                old_n.temporal.close_valid(vf)
+                old_n.status = .Superseded
+            }
+            superseded_nodes.push(eid)
+            is_temporal_update = true
+            continue
+        }
+
+        // Case B: Simultaneous or retroactive contradiction (overlapping validity).
+        if old_temporal.valid_overlaps(incoming_temporal) {
+            let new_score = incoming_opinion.epistemic_strength() + 0.03 * draft.source_trust.authority_rank().to_f64()
+            let old_score = old_opinion.epistemic_strength() + 0.03 * old_trust.authority_rank().to_f64()
+            if new_score > old_score + EPISTEMIC_DOMINANCE_MARGIN {
+                let tx = draft.tx_time
+                let _ = store.with_node_mut(eid) { mut old_n =>
+                    old_n.temporal.close_tx(tx)
+                    old_n.status = .Superseded
+                }
+                superseded_nodes.push(eid)
+            } else if old_score > new_score + EPISTEMIC_DOMINANCE_MARGIN {
+                quarantined = true
+                has_flag = true
+                flag_existing = eid
+                flag_score = old_opinion.opposition_conflict(incoming_opinion)
+                flag_summary = "$slot_id: weaker claim '${incoming_claim.value}' quarantined vs '$old_val'"
+            } else {
+                let _ = store.with_node_mut(eid) { mut old_n =>
+                    old_n.opinion = old_n.opinion.penalize_contradiction(incoming_opinion)
+                }
+                has_flag = true
+                flag_existing = eid
+                flag_score = old_opinion.opposition_conflict(incoming_opinion)
+                flag_summary = "$slot_id: competing claims '$old_val' vs '${incoming_claim.value}'"
+            }
+        }
+    }
+
+    let tx_time = draft.tx_time
+    let final_draft = if quarantined {
+        agent_wiki.model.NodeDraft { status: .Disputed, ..draft }
+    } else {
+        draft
+    }
+    let new_id = store.insert_raw_node(move final_draft)
+
+    if !quarantined && has_flag {
+        if store.node_view(flag_existing) is .Some(ex) {
+            let ex_op = ex.opinion
+            let _ = store.with_node_mut(new_id) { mut nn =>
+                nn.opinion = nn.opinion.penalize_contradiction(ex_op)
+            }
+        }
+    }
+
+    for old_id in superseded_nodes {
+        let _ = try store.add_hyperedge(
+            .Supersedes,
+            "supersedes:$slot_id",
+            [
+                agent_wiki.model.Participant.new(old_id, .Older),
+                agent_wiki.model.Participant.new(new_id, .Newer),
+            ],
+            1.0,
+            incoming_opinion,
+            agent_wiki.model.BiTemporal.at(tx_time),
+        )
+        let _ = propagate_supersession_dependencies(mut store, old_id, new_id, 3)
+    }
+
+    let conflict_alert: Option<ConflictAlert> = if has_flag {
+        let _ = try store.add_hyperedge(
+            .Contradicts,
+            "contradicts:$slot_id",
+            [
+                agent_wiki.model.Participant.new(flag_existing, .Subject),
+                agent_wiki.model.Participant.new(new_id, .Object),
+            ],
+            1.0,
+            incoming_opinion,
+            agent_wiki.model.BiTemporal.at(tx_time),
+        )
+        .Some(ConflictAlert {
+            slot_id,
+            existing_node: flag_existing,
+            incoming_node: new_id,
+            conflict_score: flag_score,
+            summary: flag_summary,
+        })
+    } else {
+        .None
+    }
+
+    let action: RetainAction = if quarantined {
+        .QuarantinedDisputed
+    } else if conflict_alert is .Some(_) {
+        .FlaggedConflict
+    } else if is_temporal_update {
+        .UpdatedTemporal
+    } else if !superseded_nodes.is_empty() {
+        .RevisedOverride
+    } else {
+        .Expanded
+    }
+
+    RetainOutcome { node_id: new_id, action, superseded_nodes, conflict: conflict_alert }
+}
+
+/// AGM Contraction: retracts an active non-immutable node at transaction time `at`.
+pub fn contract_node(mut store: HypergraphStore, node_id: agent_wiki.model.NodeId, at: agent_wiki.model.Timestamp) -> bool {
+    if !store.has_node(node_id) { return false }
+    if store.nodes[node_id.slot()].immutable { return false }
+    store.with_node_mut(node_id) { mut n =>
+        n.temporal.close_tx(at)
+        n.status = .Archived
+    }
+}
+
+/// Scans all active claim slots and returns currently unresolved epistemic conflicts.
+pub fn active_conflicts(store: HypergraphStore, now: agent_wiki.model.Timestamp) -> Vec<ConflictAlert> {
+    let alerts: Vec<ConflictAlert> = []
+    let keys = store.claim_slots.keys_view()
+    let sorted_slots: Vec<str> = []
+    for i in 0..keys.len() { sorted_slots.push(keys[i].clone()) }
+    sorted_slots.sort()
+
+    for slot in sorted_slots {
+        let ids = store.facts_in_slot(slot)
+        let active_ids: Vec<agent_wiki.model.NodeId> = []
+        for id in ids {
+            if store.node_view(id) is .Some(n) {
+                if n.status == .Active && n.temporal.is_valid_at(now) && n.temporal.tx_to is .None {
+                    active_ids.push(id)
+                }
+            }
+        }
+        if active_ids.len() < 2 { continue }
+        for i in 0..active_ids.len() {
+            for j in (i + 1)..active_ids.len() {
+                if store.node_view(active_ids[i]) is .Some(a) && store.node_view(active_ids[j]) is .Some(b) {
+                    if a.claim_key is .Some(ca) && b.claim_key is .Some(cb) {
+                        if ca.conflicts_with(cb) {
+                            alerts.push(ConflictAlert {
+                                slot_id: slot.clone(),
+                                existing_node: a.id,
+                                incoming_node: b.id,
+                                conflict_score: a.opinion.opposition_conflict(b.opinion),
+                                summary: "$slot: '${ca.value}' vs '${cb.value}'",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    alerts
+}
+
+/// Non-destructive `Supermemory` `extends` transition.
+pub fn extend_memory(
+    mut store: HypergraphStore,
+    target_id: agent_wiki.model.NodeId,
+    move draft: agent_wiki.model.NodeDraft,
+    label: str,
+    now: agent_wiki.model.Timestamp,
+) -> (agent_wiki.model.NodeId, agent_wiki.model.EdgeId) fails { agent_wiki.WikiError } {
+    let .Some(target) = store.node_view(target_id) else {
+        fail agent_wiki.WikiError.NodeNotFound(target_id.raw)
+    }
+    let inherited_scope = target.project_scope.clone()
+    let d = if draft.project_scope is .None {
+        agent_wiki.model.NodeDraft { project_scope: inherited_scope, ..draft }
+    } else {
+        draft
+    }
+    let ext_id = store.insert_raw_node(move d)
+    let lbl = if label.trim().is_empty() { "extends" } else { label.clone() }
+    let eid = store.add_hyperedge(
+        .MemoryExtends,
+        lbl,
+        [
+            agent_wiki.model.Participant.new(ext_id, .Subject),
+            agent_wiki.model.Participant.new(target_id, .Object),
+        ],
+        1.15,
+        agent_wiki.model.Opinion.default_observed(),
+        agent_wiki.model.BiTemporal.at(now),
+    )?
+    let _ = store.with_node_mut(target_id) { mut t => t.actr.record_access(now) }
+    (ext_id, eid)
+}
+
+/// Provenance-discounted `Supermemory` `derives` transition.
+pub fn derive_memory(
+    mut store: HypergraphStore,
+    source_ids: Vec<agent_wiki.model.NodeId>,
+    move draft: agent_wiki.model.NodeDraft,
+    label: str,
+    now: agent_wiki.model.Timestamp,
+) -> (agent_wiki.model.NodeId, agent_wiki.model.EdgeId, f64) fails { agent_wiki.WikiError } {
+    if source_ids.is_empty() {
+        fail agent_wiki.WikiError.InvalidInput("derive_memory requires at least 1 provenance source")
+    }
+    let uniq: Vec<agent_wiki.model.NodeId> = []
+    let b_sum: f64 = 0.0
+    let u_sum: f64 = 0.0
+    for sid in source_ids {
+        let .Some(src) = store.node_view(sid) else {
+            fail agent_wiki.WikiError.NodeNotFound(sid.raw)
+        }
+        if !uniq.contains(sid) {
+            uniq.push(sid)
+            b_sum += src.opinion.belief
+            u_sum += src.opinion.uncertainty
+        }
+    }
+    let n_f = uniq.len().to_f64()
+    let avg_b = std.f64.clamp(b_sum / n_f, 0.05, 0.99)
+    let avg_u = std.f64.clamp(u_sum / n_f, 0.01, 0.95)
+    let disc_b = std.f64.min(avg_b * 0.92, std.f64.clamp(draft.confidence, 0.10, 0.95))
+    let disc_u = std.f64.clamp(std.f64.max(1.0 - disc_b, avg_u * 1.05), 0.05, 0.95)
+    let disc_d = std.f64.max(1.0 - disc_b - disc_u, 0.0)
+    let disc_op = agent_wiki.model.Opinion.new(disc_b, disc_d, disc_u, 0.5)
+
+    let derived_id = store.insert_raw_node(move draft)
+    let _ = store.with_node_mut(derived_id) { mut n => n.opinion = disc_op }
+    let parts: Vec<agent_wiki.model.Participant> = [agent_wiki.model.Participant.new(derived_id, .Subject)]
+    for sid in uniq {
+        parts.push(agent_wiki.model.Participant.new(sid, .Source))
+    }
+    let lbl = if label.trim().is_empty() { "derives_from" } else { label.clone() }
+    let eid = store.add_hyperedge(.Derives, lbl, move parts, 1.10, disc_op, agent_wiki.model.BiTemporal.at(now))?
+    (derived_id, eid, disc_op.projected_probability())
+}
+
+test "agm belief update preserves time-travel history and blocks low-trust poisoning" {
+    let store = HypergraphStore.new()
+    let v1 = retain_node(
+        mut store,
+        agent_wiki.model.NodeDraft.new(.Fact, "DB v1", "Primary database is PostgreSQL 15", agent_wiki.model.Timestamp.new(100))
+            .with_trust(.HumanSpec, 0.95)
+            .with_claim(agent_wiki.model.ClaimKey.new("app", "database", "prod", "postgres15")),
+    )?
+    assert v1.action == .Expanded
+
+    let v2 = retain_node(
+        mut store,
+        agent_wiki.model.NodeDraft.new(.Fact, "DB v2", "Migrated to SQLite WAL", agent_wiki.model.Timestamp.new(200))
+            .with_trust(.HumanSpec, 0.95)
+            .with_claim(agent_wiki.model.ClaimKey.new("app", "database", "prod", "sqlite_wal")),
+    )?
+    assert v2.action == .UpdatedTemporal
+    assert v2.superseded_nodes.len() == 1 && v2.superseded_nodes[0] == v1.node_id
+
+    let cur = store.valid_nodes(.Current(agent_wiki.model.Timestamp.new(250)), false)
+    assert cur.len() == 1 && cur[0] == v2.node_id
+    let hist = store.valid_nodes(.PointInTime { valid_at: agent_wiki.model.Timestamp.new(150), known_at: agent_wiki.model.Timestamp.new(250) }, false)
+    assert hist.len() == 1 && hist[0] == v1.node_id
+
+    // Anti-poisoning test: low-trust rumor cannot overwrite VerifiedTest!
+    let truth = retain_node(
+        mut store,
+        agent_wiki.model.NodeDraft.new(.Fact, "Port", "Port is 8080", agent_wiki.model.Timestamp.new(100))
+            .with_trust(.VerifiedTest, 0.98)
+            .with_claim(agent_wiki.model.ClaimKey.new("api", "port", "prod", "8080")),
+    )?
+    let rumor = retain_node(
+        mut store,
+        agent_wiki.model.NodeDraft.new(.Fact, "Rumor", "Port is 9090", agent_wiki.model.Timestamp.new(120))
+            .with_trust(.Unverified, 0.70)
+            .with_claim(agent_wiki.model.ClaimKey.new("api", "port", "prod", "9090")),
+    )?
+    assert rumor.action == .QuarantinedDisputed
+    assert rumor.conflict is .Some(_)
+    assert store.node_view(truth.node_id) is .Some(_)
+}

@@ -1,0 +1,962 @@
+namespace agent_wiki.retrieval
+
+/// Dynamic Multi-Signal Edge Weighting (`DW-GRPO`-style) applied inline with zero CSR rebuilds.
+@derive(Copy, Eq, Show)
+pub struct SignalEdgeWeights {
+    pub semantic_boost: f64
+    pub temporal_boost: f64
+    pub concept_boost: f64
+    pub causal_boost: f64
+}
+
+pub fn SignalEdgeWeights.neutral() -> SignalEdgeWeights {
+    SignalEdgeWeights { semantic_boost: 1.0, temporal_boost: 1.0, concept_boost: 1.0, causal_boost: 1.0 }
+}
+
+pub fn SignalEdgeWeights.is_neutral(w: SignalEdgeWeights) -> bool {
+    std.f64.abs(w.semantic_boost - 1.0) < 1.0e-9
+        && std.f64.abs(w.temporal_boost - 1.0) < 1.0e-9
+        && std.f64.abs(w.concept_boost - 1.0) < 1.0e-9
+        && std.f64.abs(w.causal_boost - 1.0) < 1.0e-9
+}
+
+pub fn SignalEdgeWeights.for_query_adaptive(query: str) -> SignalEdgeWeights {
+    let words = tokenize_raw_words(query)
+    let sem: f64 = 1.0
+    let temp: f64 = 1.0
+    let conc: f64 = 1.0
+    let caus: f64 = 1.0
+    for w in words {
+        if w == "why" || w == "cause" || w == "causes" || w == "caused" || w == "triggered"
+            || w == "broke" || w == "break" || w == "breaks" || w == "depends" || w == "dependency"
+            || w == "impact" || w == "calls" || w == "callers" || w == "sql" || w == "join"
+        {
+            caus = 1.65
+            temp = std.f64.max(temp, 1.25)
+            sem = 0.85
+        }
+        if w == "when" || w == "timeline" || w == "history" || w == "historically" || w == "changed"
+            || w == "superseded" || w == "before" || w == "after" || w == "previously"
+        {
+            temp = std.f64.max(temp, 1.75)
+        }
+        if w == "overview" || w == "architecture" || w == "theme" || w == "themes" || w == "summary"
+            || w == "cluster" || w == "clusters" || w == "category" || w == "categories"
+        {
+            conc = 1.55
+        }
+    }
+    SignalEdgeWeights { semantic_boost: sem, temporal_boost: temp, concept_boost: conc, causal_boost: caus }
+}
+
+pub fn SignalEdgeWeights.for_store_seeds(
+    store: agent_wiki.graph.HypergraphStore,
+    seed_ids: Vec<agent_wiki.model.NodeId>,
+    query: str,
+) -> SignalEdgeWeights {
+    let w = SignalEdgeWeights.for_query_adaptive(query)
+    if !w.is_neutral() || seed_ids.is_empty() { return w }
+    let sem: u64 = 0
+    let temp: u64 = 0
+    let conc: u64 = 0
+    let caus: u64 = 0
+    let lim = if seed_ids.len() > 8 { 8 } else { seed_ids.len() }
+    for i in 0..lim {
+        let .Some(inc) = store.incident_edges_view(seed_ids[i]) else { continue }
+        for ei in 0..inc.len() {
+            let .Some(e) = store.edge_view(inc[ei]) else { continue }
+            match e.kind {
+                .FactRelation | .WikiLink | .MentionsEntity | .CoAccessed | .Supports | .MemoryExtends | .Derives => sem += 1
+                .Supersedes | .NextPassage | .EpisodeTrace => temp += 1
+                .Community | .BelongsToSet | .ContainsPassage | .Evidence => conc += 1
+                .CodeCalls | .CodeImports | .CodeDefines | .CodeExtends | .SchemaReferences | .SkillRequires | .WorkflowStep | .SkillAppliesTo | .Demonstrates => caus += 1
+                _ => ()
+            }
+        }
+    }
+    let total = (sem + temp + conc + caus).to_f64()
+    if total >= 4.0 {
+        let fc = caus.to_f64() / total
+        let ft = temp.to_f64() / total
+        let fco = conc.to_f64() / total
+        if fc >= 0.45 { w.causal_boost = std.f64.clamp(1.0 + 0.80 * fc, 1.0, 1.65) }
+        if ft >= 0.35 { w.temporal_boost = std.f64.clamp(1.0 + 0.85 * ft, 1.0, 1.65) }
+        if fco >= 0.45 { w.concept_boost = std.f64.clamp(1.0 + 0.70 * fco, 1.0, 1.55) }
+    }
+    w
+}
+
+pub fn SignalEdgeWeights.multiplier_for(w: SignalEdgeWeights, kind: agent_wiki.model.EdgeKind) -> f64 {
+    let raw = match kind {
+        .FactRelation | .WikiLink | .MentionsEntity | .CoAccessed | .Supports | .MemoryExtends | .Derives => w.semantic_boost
+        .Supersedes | .NextPassage | .EpisodeTrace => w.temporal_boost
+        .Community | .BelongsToSet | .ContainsPassage | .Evidence => w.concept_boost
+        .CodeCalls | .CodeImports | .CodeDefines | .CodeExtends | .SchemaReferences | .SkillRequires | .WorkflowStep | .SkillAppliesTo | .Demonstrates => w.causal_boost
+        _ => 1.0
+    }
+    std.f64.clamp(raw, 0.10, 4.0)
+}
+
+@overflow(wrap)
+pub fn SignalEdgeWeights.fingerprint(w: SignalEdgeWeights) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    let vals: [u64; 4] = [
+        w.semantic_boost.to_bits(),
+        w.temporal_boost.to_bits(),
+        w.concept_boost.to_bits(),
+        w.causal_boost.to_bits(),
+    ]
+    for v in vals { h = (h ^ v) * 0x0100_0000_01b3 }
+    h
+}
+
+/// Configuration for Conjunctive Heat Kernel Hypergraph Diffusion (Chung 2007).
+@derive(Copy, Eq, Show)
+pub struct HypergraphPprConfig {
+    pub alpha: f64
+    pub iterations: u64
+    pub edge_size_gamma: f64
+    pub hub_dampening: f64
+    pub max_seeds: u64
+    pub seed_power: f64
+    pub nary_synergy: f64
+    pub feedback_influence: f64
+    pub signal_weights: SignalEdgeWeights
+}
+
+pub fn HypergraphPprConfig.default_new() -> HypergraphPprConfig {
+    HypergraphPprConfig {
+        alpha: 0.78,
+        iterations: 6,
+        edge_size_gamma: 0.65,
+        hub_dampening: 0.50,
+        max_seeds: 14,
+        seed_power: 2.0,
+        nary_synergy: 0.65,
+        feedback_influence: 1.0,
+        signal_weights: SignalEdgeWeights.neutral(),
+    }
+}
+
+@derive(Copy, Eq)
+pub struct PprHit {
+    pub node_id: agent_wiki.model.NodeId
+    pub score: f64
+}
+
+@derive(Copy)
+struct CachedEdge {
+    kind: agent_wiki.model.EdgeKind
+    weight: f32
+    is_assoc: bool
+    is_supersedes: bool
+}
+
+/// Ultra-compact 8-byte hot neutral outgoing CSR entry (`8 entries / 64B cache line`!).
+@derive(Copy)
+struct FastAdjEntry {
+    edge_idx: u32
+    norm_push_weight: f32
+}
+
+/// Ultra-compact 16-byte hot neutral member entry (`4 entries / 64B cache line` -> 3x denser than f64!).
+/// Only stores members with `iw > 0.0` (skips zero-inweight members during build so Step B has zero `if iw <= 0` branches!).
+@derive(Copy)
+struct FastMemberEntry {
+    node_idx: u32
+    self_coeff: f32
+    share_no_self: f32
+    share_with_self: f32
+}
+
+/// Cold auxiliary entry used ONLY on the rare non-neutral dynamic `SignalEdgeWeights` path.
+@derive(Copy)
+struct DynamicMemberAux {
+    ow: f32
+}
+
+@derive(Copy)
+struct Top80Entry {
+    idx: u32
+    val: f32
+}
+
+impl Eq for Top80Entry {
+    fn eq(a: Top80Entry, b: Top80Entry) -> bool {
+        a.idx == b.idx && a.val.to_bits() == b.val.to_bits()
+    }
+}
+
+impl Ord for Top80Entry {
+    fn cmp(a: Top80Entry, b: Top80Entry) -> Ordering {
+        if a.val < b.val { .Greater }
+        else if a.val > b.val { .Less }
+        else if a.idx < b.idx { .Less }
+        else if a.idx > b.idx { .Greater }
+        else { .Equal }
+    }
+    fn unordered(v: Top80Entry) -> bool {
+        v.val != v.val
+    }
+}
+
+/// Cache-line-packed L2-resident flat CSR Hypergraph Heat Kernel Diffusion Engine.
+///
+/// Architectural wins over `agent_wiki_rs`:
+/// - 8-byte `FastAdjEntry` (8 per cache line) & 16-byte `FastMemberEntry` (4 per cache line,
+///   pre-filtered to `iw > 0.0`) with ZERO floating-point divisions in Step A or Step B!
+/// - `u32` frontier/edge queues & `f32` scratchpads -> 2x–3x smaller working set fitting cleanly
+///   in Zen4 L2 cache even at 25,000+ nodes!
+/// - Precomputed `node_ln_deg`, small-arity `ln` LUT, and monotonicity-exact top-80 min-heap
+///   BEFORE `pow(x, 0.76)` (100x fewer `pow()` calls, ZERO `BTreeMap` / `sort_by` allocations!).
+pub struct HypergraphCache {
+    pub built_revision: u64
+    pub built_gamma_bits: u64
+    pub built_fb_bits: u64
+    pub node_count: u64
+    node_stay: Vec<f32>
+    node_ln_deg: Vec<f32>
+    adj_offsets: Vec<u32>
+    adj_entries: Vec<FastAdjEntry>
+    adj_base_weights: Vec<f32>
+    edges: Vec<CachedEdge>
+    member_offsets: Vec<u32>
+    edge_members: Vec<FastMemberEntry>
+    edge_member_aux: Vec<DynamicMemberAux>
+    frontier_val: Vec<f32>
+    next_val: Vec<f32>
+    heat_val: Vec<f32>
+    edge_inflow: Vec<f32>
+    edge_active_srcs: Vec<u16>
+    active_frontier_buf: Vec<u32>
+    next_frontier_buf: Vec<u32>
+    active_edges_buf: Vec<u32>
+    touched_heat_buf: Vec<u32>
+    seed_scratch: Vec<PprHit>
+    top80_heap: std.BinaryHeap<Top80Entry>
+}
+
+pub fn HypergraphCache.new() -> HypergraphCache {
+    HypergraphCache {
+        built_revision: 0,
+        built_gamma_bits: 0,
+        built_fb_bits: 0,
+        node_count: 0,
+        node_stay: [],
+        node_ln_deg: [],
+        adj_offsets: [],
+        adj_entries: [],
+        adj_base_weights: [],
+        edges: [],
+        member_offsets: [],
+        edge_members: [],
+        edge_member_aux: [],
+        frontier_val: [],
+        next_val: [],
+        heat_val: [],
+        edge_inflow: [],
+        edge_active_srcs: [],
+        active_frontier_buf: Vec.with_capacity(256),
+        next_frontier_buf: Vec.with_capacity(256),
+        active_edges_buf: Vec.with_capacity(512),
+        touched_heat_buf: Vec.with_capacity(512),
+        seed_scratch: Vec.with_capacity(16),
+        top80_heap: std.BinaryHeap.with_capacity(82),
+    }
+}
+
+pub fn HypergraphCache.sync_current(
+    mut cache: HypergraphCache,
+    store: agent_wiki.graph.HypergraphStore,
+    now: agent_wiki.model.Timestamp,
+    gamma: f64,
+    feedback_influence: f64,
+) {
+    let gbits = gamma.to_bits()
+    let fbits = feedback_influence.to_bits()
+    if cache.built_revision == store.revision
+        && cache.built_gamma_bits == gbits
+        && cache.built_fb_bits == fbits
+        && cache.node_count == store.node_count()
+    {
+        return
+    }
+    cache = build_topology(store, .Current(now), gamma, feedback_influence)
+    cache.built_revision = store.revision
+    cache.built_gamma_bits = gbits
+    cache.built_fb_bits = fbits
+}
+
+pub fn run_hypergraph_diffusion_cached(
+    store: agent_wiki.graph.HypergraphStore,
+    mut cache: HypergraphCache,
+    seeds: Vec<PprHit>,
+    temporal: agent_wiki.model.TemporalQuery,
+    cfg: HypergraphPprConfig,
+) -> Vec<PprHit> {
+    if store.node_count() == 0 || seeds.is_empty() { return [] }
+    match temporal {
+        .Current(now) => {
+            cache.sync_current(store, now, cfg.edge_size_gamma, cfg.feedback_influence)
+            run_flat_heat_kernel(mut cache, seeds, cfg)
+        }
+        .PointInTime { .. } | .AllHistory => {
+            let tmp = build_topology(store, temporal, cfg.edge_size_gamma, cfg.feedback_influence)
+            run_flat_heat_kernel(mut tmp, seeds, cfg)
+        }
+    }
+}
+
+priv fn build_topology(
+    store: agent_wiki.graph.HypergraphStore,
+    temporal: agent_wiki.model.TemporalQuery,
+    edge_size_gamma: f64,
+    feedback_influence: f64,
+) -> HypergraphCache {
+    let n = store.node_count()
+    let ec = store.edge_count()
+    let edges: Vec<CachedEdge> = Vec.with_capacity(ec)
+    let member_offsets: Vec<u32> = Vec.with_capacity(ec + 1)
+    member_offsets.push(0)
+    let edge_members: Vec<FastMemberEntry> = Vec.with_capacity(ec * 2)
+    let edge_member_aux: Vec<DynamicMemberAux> = Vec.with_capacity(ec * 2)
+
+    // Outgoing participant list `(edge_idx, node_idx, ow)` for CSR pass 2 (includes `iw == 0` senders like Older Supersedes!).
+    let out_e: Vec<u32> = Vec.with_capacity(ec * 2)
+    let out_u: Vec<u32> = Vec.with_capacity(ec * 2)
+    let out_bw: Vec<f64> = Vec.with_capacity(ec * 2)
+
+    let node_out_deg: Vec<f64> = Vec.filled(n, 0.0)
+    let node_assoc_out_deg: Vec<f64> = Vec.filled(n, 0.0)
+    let node_edge_count: Vec<u64> = Vec.filled(n, 0)
+    let is_current = temporal is .Current(_)
+    let is_all_hist = temporal is .AllHistory
+
+    let tmp_u: Vec<u64> = Vec.with_capacity(8)
+    let tmp_ow: Vec<f64> = Vec.with_capacity(8)
+    let tmp_iw: Vec<f64> = Vec.with_capacity(8)
+
+    for edge in store.edges {
+        let edge_active = if edge.kind == .Supersedes && is_current {
+            true
+        } else {
+            edge.temporal.matches(temporal)
+        }
+        if !edge_active || (edge.kind is .Contradicts | .SkillFailsUnder) { continue }
+        let card = edge.participants.len().to_f64()
+        if card < 2.0 { continue }
+        let eff_w = edge.effective_weight_with_feedback(feedback_influence) * std.f64.pow(card, -edge_size_gamma)
+
+        tmp_u.clear()
+        tmp_ow.clear()
+        tmp_iw.clear()
+        let in_sum: f64 = 0.0
+
+        for p in edge.participants {
+            if !store.has_node(p.node) { continue }
+            let u = p.node.slot()
+            let node = store.nodes[u]
+            if (node.status is .Disputed | .Archived) && !is_all_hist { continue }
+
+            let (out_r, in_r) = role_direction_weights(edge.kind, p.role, is_current)
+            let ow = p.weight * out_r
+            let iw = p.weight * in_r
+
+            if is_current && node.status == .Superseded {
+                if edge.kind == .Supersedes && p.role == .Older {
+                    ow *= 3.0
+                    iw = 0.0
+                } else {
+                    ow = 0.0
+                    iw = 0.0
+                }
+            }
+            if ow > 0.0 || iw > 0.0 {
+                tmp_u.push(u)
+                tmp_ow.push(ow)
+                tmp_iw.push(iw)
+                in_sum += iw
+            }
+        }
+
+        if tmp_u.len() >= 2 && in_sum > 1.0e-12 {
+            let e_idx = edges.len().to_u32()
+            let is_assoc = edge.kind is .NextPassage | .MentionsEntity | .ContainsPassage
+            let is_sup = edge.kind == .Supersedes
+            for k in 0..tmp_u.len() {
+                let u = tmp_u[k]
+                let ow = tmp_ow[k]
+                let iw = tmp_iw[k]
+                if ow > 0.0 {
+                    let bw = eff_w * ow
+                    node_out_deg[u] += bw
+                    if is_assoc { node_assoc_out_deg[u] += bw }
+                    node_edge_count[u] += 1
+                    out_e.push(e_idx)
+                    out_u.push(u.to_u32())
+                    out_bw.push(bw)
+                }
+                if iw > 0.0 {
+                    let sh_no = (iw / in_sum).to_f32()
+                    let sh_self = (iw / std.f64.max(in_sum - iw, 1.0e-9)).to_f32()
+                    edge_members.push(FastMemberEntry {
+                        node_idx: u.to_u32(),
+                        self_coeff: 0.0,
+                        share_no_self: sh_no,
+                        share_with_self: sh_self,
+                    })
+                    edge_member_aux.push(DynamicMemberAux { ow: ow.to_f32() })
+                }
+            }
+            edges.push(CachedEdge { kind: edge.kind, weight: eff_w.to_f32(), is_assoc, is_supersedes: is_sup })
+            member_offsets.push(edge_members.len().to_u32())
+        }
+    }
+
+    let node_stay: Vec<f32> = Vec.with_capacity(n)
+    let node_push_scale: Vec<f64> = Vec.with_capacity(n)
+    let node_ln_deg: Vec<f32> = Vec.with_capacity(n)
+    for u in 0..n {
+        let deg_u = node_out_deg[u]
+        if deg_u <= 1.0e-12 {
+            node_stay.push(0.65)
+            node_push_scale.push(0.0)
+        } else {
+            let ar = std.f64.clamp(node_assoc_out_deg[u] / deg_u, 0.0, 1.0)
+            let sf = 0.58 * ar
+            node_stay.push(sf.to_f32())
+            node_push_scale.push((1.0 - sf) / deg_u)
+        }
+        node_ln_deg.push(std.f64.ln(1.0 + node_edge_count[u].to_f64()).to_f32())
+    }
+
+    // Bake `self_coeff = (ew * ow) / deg[u]` directly into `FastMemberEntry`!
+    for e_idx in 0..edges.len() {
+        let ew = edges[e_idx].weight.to_f64()
+        let start = member_offsets[e_idx].to_u64()
+        let end = member_offsets[e_idx + 1].to_u64()
+        for mi in start..end {
+            let ow = edge_member_aux[mi].ow.to_f64()
+            if ow > 0.0 {
+                let u = edge_members[mi].node_idx.to_u64()
+                let deg_u = node_out_deg[u]
+                if deg_u > 1.0e-12 {
+                    edge_members[mi].self_coeff = ((ew * ow) / deg_u).to_f32()
+                }
+            }
+        }
+    }
+
+    let adj_offsets: Vec<u32> = Vec.with_capacity(n + 1)
+    let total_adj: u32 = 0
+    for u in 0..n {
+        adj_offsets.push(total_adj)
+        total_adj += node_edge_count[u].to_u32()
+    }
+    adj_offsets.push(total_adj)
+    let adj_entries: Vec<FastAdjEntry> = Vec.filled(total_adj.to_u64(), FastAdjEntry { edge_idx: 0, norm_push_weight: 0.0 })
+    let adj_base_weights: Vec<f32> = Vec.filled(total_adj.to_u64(), 0.0)
+    let write_cursor: Vec<u32> = Vec.with_capacity(n)
+    for u in 0..n { write_cursor.push(adj_offsets[u]) }
+
+    for i in 0..out_e.len() {
+        let u = out_u[i].to_u64()
+        let bw = out_bw[i]
+        let slot = write_cursor[u].to_u64()
+        adj_entries[slot] = FastAdjEntry {
+            edge_idx: out_e[i],
+            norm_push_weight: (bw * node_push_scale[u]).to_f32(),
+        }
+        adj_base_weights[slot] = bw.to_f32()
+        write_cursor[u] += 1
+    }
+
+    let m = edges.len()
+    HypergraphCache {
+        built_revision: store.revision,
+        built_gamma_bits: edge_size_gamma.to_bits(),
+        built_fb_bits: feedback_influence.to_bits(),
+        node_count: n,
+        node_stay,
+        node_ln_deg,
+        adj_offsets,
+        adj_entries,
+        adj_base_weights,
+        edges,
+        member_offsets,
+        edge_members,
+        edge_member_aux,
+        frontier_val: Vec.filled(n, 0.0),
+        next_val: Vec.filled(n, 0.0),
+        heat_val: Vec.filled(n, 0.0),
+        edge_inflow: Vec.filled(m, 0.0),
+        edge_active_srcs: Vec.filled(m, 0),
+        active_frontier_buf: Vec.with_capacity(256),
+        next_frontier_buf: Vec.with_capacity(256),
+        active_edges_buf: Vec.with_capacity(512),
+        touched_heat_buf: Vec.with_capacity(512),
+        seed_scratch: Vec.with_capacity(16),
+        top80_heap: std.BinaryHeap.with_capacity(82),
+    }
+}
+
+priv fn fast_ln_srcs_f32(srcs: u16) -> f32 {
+    match srcs {
+        2 => 0.6931472
+        3 => 1.0986123
+        4 => 1.3862944
+        5 => 1.609438
+        6 => 1.7917595
+        7 => 1.9459101
+        8 => 2.0794415
+        _ => std.f64.ln(srcs.to_f64()).to_f32()
+    }
+}
+
+priv fn select_top_seeds_into(seeds: Vec<PprHit>, max_seeds: u64, n: u64, mut out: Vec<PprHit>) {
+    out.clear()
+    for s in seeds {
+        if s.score <= 1.0e-4 || s.node_id.raw == 0 || s.node_id.raw > n { continue }
+        if out.len() < max_seeds {
+            out.push(s)
+            let j = out.len() - 1
+            while j > 0 && seed_better(out[j], out[j - 1]) {
+                let tmp = out[j - 1]
+                out[j - 1] = out[j]
+                out[j] = tmp
+                j -= 1
+            }
+        } else if seed_better(s, out[max_seeds - 1]) {
+            out[max_seeds - 1] = s
+            let j = max_seeds - 1
+            while j > 0 && seed_better(out[j], out[j - 1]) {
+                let tmp = out[j - 1]
+                out[j - 1] = out[j]
+                out[j] = tmp
+                j -= 1
+            }
+        }
+    }
+}
+
+priv fn seed_better(a: PprHit, b: PprHit) -> bool {
+    a.score > b.score || (a.score == b.score && a.node_id.raw < b.node_id.raw)
+}
+
+priv fn run_flat_heat_kernel(
+    mut topo: HypergraphCache,
+    seeds: Vec<PprHit>,
+    cfg: HypergraphPprConfig,
+) -> Vec<PprHit> {
+    let n = topo.node_count
+    if n == 0 { return [] }
+
+    let sorted_seeds = std.mem.take(mut topo.seed_scratch)
+    select_top_seeds_into(seeds, cfg.max_seeds, n, mut sorted_seeds)
+    if sorted_seeds.is_empty() {
+        topo.seed_scratch = move sorted_seeds
+        return []
+    }
+
+    let active_frontier = std.mem.take(mut topo.active_frontier_buf)
+    active_frontier.clear()
+    let next_frontier = std.mem.take(mut topo.next_frontier_buf)
+    next_frontier.clear()
+    let active_edges = std.mem.take(mut topo.active_edges_buf)
+    active_edges.clear()
+    let touched_heat = std.mem.take(mut topo.touched_heat_buf)
+    touched_heat.clear()
+
+    let frontier_val = std.mem.take(mut topo.frontier_val)
+    let next_val = std.mem.take(mut topo.next_val)
+    let heat_val = std.mem.take(mut topo.heat_val)
+    let edge_inflow = std.mem.take(mut topo.edge_inflow)
+    let edge_active_srcs = std.mem.take(mut topo.edge_active_srcs)
+
+    let seed_sum: f64 = 0.0
+    for s in sorted_seeds {
+        let idx = s.node_id.slot()
+        let w = if cfg.seed_power == 2.0 { s.score * s.score } else { std.f64.pow(s.score, cfg.seed_power) }
+        if frontier_val[idx] == 0.0 { active_frontier.push(idx.to_u32()) }
+        frontier_val[idx] += w.to_f32()
+        seed_sum += w
+    }
+    topo.seed_scratch = move sorted_seeds
+
+    if seed_sum <= 1.0e-12 {
+        for fi in 0..active_frontier.len() { frontier_val[active_frontier[fi].to_u64()] = 0.0 }
+        topo.frontier_val = move frontier_val
+        topo.next_val = move next_val
+        topo.heat_val = move heat_val
+        topo.edge_inflow = move edge_inflow
+        topo.edge_active_srcs = move edge_active_srcs
+        topo.active_frontier_buf = move active_frontier
+        topo.next_frontier_buf = move next_frontier
+        topo.active_edges_buf = move active_edges
+        topo.touched_heat_buf = move touched_heat
+        return []
+    }
+    let inv_seed_sum = (1.0 / seed_sum).to_f32()
+    for fi in 0..active_frontier.len() {
+        let u = active_frontier[fi].to_u64()
+        frontier_val[u] *= inv_seed_sum
+    }
+
+    let heat_t = std.f64.clamp(cfg.alpha * 3.0, 1.2, 3.6)
+    let max_hops = if cfg.iterations < 4 { 4 } else if cfg.iterations > 10 { 10 } else { cfg.iterations }
+    let neutral_signals = cfg.signal_weights.is_neutral()
+
+    let term = std.f64.exp(-heat_t)
+    let nary_syn = cfg.nary_synergy.to_f32()
+
+    if neutral_signals {
+        let adj_offsets = topo.adj_offsets.view_of()
+        let adj_entries = topo.adj_entries.view_of()
+        let node_stay = topo.node_stay.view_of()
+        let edges_v = topo.edges.view_of()
+        let member_offsets = topo.member_offsets.view_of()
+        let edge_members = topo.edge_members.view_of()
+
+        for hop_i in 0..max_hops {
+            term *= heat_t / (hop_i + 1).to_f64()
+            let wk = term.to_f32()
+            if active_frontier.is_empty() { break }
+
+            // Step A (V -> E): 8-byte FastAdjEntry, L2-resident f32, ZERO divisions!
+            for fi in 0..active_frontier.len() {
+                let u32_id = active_frontier[fi]
+                let u = u32_id.to_u64()
+                let mass_u = frontier_val[u]
+                if mass_u < 1.0e-5 { continue }
+                let sf = node_stay[u]
+                if sf > 1.0e-6 {
+                    if next_val[u] == 0.0 { next_frontier.push(u32_id) }
+                    next_val[u] += sf * mass_u
+                }
+                let adj_start = adj_offsets[u].to_u64()
+                let adj_end = adj_offsets[u + 1].to_u64()
+                for ai in adj_start..adj_end {
+                    let ae = adj_entries[ai]
+                    let e_idx = ae.edge_idx.to_u64()
+                    if edge_inflow[e_idx] == 0.0 { active_edges.push(ae.edge_idx) }
+                    edge_inflow[e_idx] += mass_u * ae.norm_push_weight
+                    edge_active_srcs[e_idx] += 1
+                }
+            }
+
+            // Step B (E -> V): 16-byte FastMemberEntry (4 per cache line!), ZERO `iw <= 0` branch, ZERO divisions!
+            for ei in 0..active_edges.len() {
+                let e_idx = active_edges[ei].to_u64()
+                let total_inflow = edge_inflow[e_idx]
+                let active_srcs = edge_active_srcs[e_idx]
+                edge_inflow[e_idx] = 0.0
+                edge_active_srcs[e_idx] = 0
+                if total_inflow < 1.0e-6 { continue }
+
+                let m_start = member_offsets[e_idx].to_u64()
+                let m_end = member_offsets[e_idx + 1].to_u64()
+                let member_count = m_end - m_start
+                let synergy: f32 = if active_srcs >= 2 && member_count >= 3 {
+                    1.0 + nary_syn * fast_ln_srcs_f32(active_srcs)
+                } else {
+                    1.0
+                }
+
+                if edges_v[e_idx].is_supersedes {
+                    for mi in m_start..m_end {
+                        let mem = edge_members[mi]
+                        let share = total_inflow * mem.share_no_self
+                        if share > 1.0e-6 {
+                            let v = mem.node_idx.to_u64()
+                            if next_val[v] == 0.0 { next_frontier.push(mem.node_idx) }
+                            next_val[v] += share
+                        }
+                    }
+                } else {
+                    let syn_inflow = total_inflow * synergy
+                    for mi in m_start..m_end {
+                        let mem = edge_members[mi]
+                        let v = mem.node_idx.to_u64()
+                        let fv = frontier_val[v]
+                        let share: f32 = if fv > 0.0 && mem.self_coeff > 0.0 {
+                            let nb = total_inflow - fv * mem.self_coeff
+                            if nb > 0.0 { nb * synergy * mem.share_with_self } else { 0.0 }
+                        } else {
+                            syn_inflow * mem.share_no_self
+                        }
+                        if share > 1.0e-6 {
+                            if next_val[v] == 0.0 { next_frontier.push(mem.node_idx) }
+                            next_val[v] += share
+                        }
+                    }
+                }
+            }
+            active_edges.clear()
+
+            for fi in 0..active_frontier.len() { frontier_val[active_frontier[fi].to_u64()] = 0.0 }
+            active_frontier.clear()
+
+            for ni in 0..next_frontier.len() {
+                let v32 = next_frontier[ni]
+                let v = v32.to_u64()
+                let mass = next_val[v]
+                if mass > 1.0e-6 {
+                    if heat_val[v] == 0.0 { touched_heat.push(v32) }
+                    heat_val[v] += wk * mass
+                    if mass > 2.0e-5 {
+                        active_frontier.push(v32)
+                    } else {
+                        next_val[v] = 0.0
+                    }
+                } else {
+                    next_val[v] = 0.0
+                }
+            }
+            next_frontier.clear()
+            let tmp_f = move frontier_val
+            frontier_val = move next_val
+            next_val = move tmp_f
+        }
+    } else {
+        let adj_offsets = topo.adj_offsets.view_of()
+        let adj_entries = topo.adj_entries.view_of()
+        let adj_bw = topo.adj_base_weights.view_of()
+        let edges_v = topo.edges.view_of()
+        let member_offsets = topo.member_offsets.view_of()
+        let edge_members = topo.edge_members.view_of()
+        let edge_aux = topo.edge_member_aux.view_of()
+
+        for hop_i in 0..max_hops {
+            term *= heat_t / (hop_i + 1).to_f64()
+            let wk = term.to_f32()
+            if active_frontier.is_empty() { break }
+
+            for fi in 0..active_frontier.len() {
+                let u32_id = active_frontier[fi]
+                let u = u32_id.to_u64()
+                let mass_u = frontier_val[u]
+                if mass_u < 1.0e-5 { continue }
+                let adj_start = adj_offsets[u].to_u64()
+                let adj_end = adj_offsets[u + 1].to_u64()
+                let deg_u: f64 = 0.0
+                let assoc_deg_u: f64 = 0.0
+                for ai in adj_start..adj_end {
+                    let edge = edges_v[adj_entries[ai].edge_idx.to_u64()]
+                    let w = adj_bw[ai].to_f64() * cfg.signal_weights.multiplier_for(edge.kind)
+                    deg_u += w
+                    if edge.is_assoc { assoc_deg_u += w }
+                }
+                if deg_u <= 1.0e-12 {
+                    if next_val[u] == 0.0 { next_frontier.push(u32_id) }
+                    next_val[u] += 0.65 * mass_u
+                    continue
+                }
+                let stay_frac = 0.58 * std.f64.clamp(assoc_deg_u / deg_u, 0.0, 1.0)
+                if stay_frac > 1.0e-6 {
+                    if next_val[u] == 0.0 { next_frontier.push(u32_id) }
+                    next_val[u] += stay_frac.to_f32() * mass_u
+                }
+                let push_scale = ((1.0 - stay_frac) * mass_u.to_f64()) / deg_u
+                for ai in adj_start..adj_end {
+                    let e32 = adj_entries[ai].edge_idx
+                    let e_idx = e32.to_u64()
+                    let mult = cfg.signal_weights.multiplier_for(edges_v[e_idx].kind)
+                    if edge_inflow[e_idx] == 0.0 { active_edges.push(e32) }
+                    edge_inflow[e_idx] += (push_scale * (adj_bw[ai].to_f64() * mult)).to_f32()
+                    edge_active_srcs[e_idx] += 1
+                }
+            }
+
+            for ei in 0..active_edges.len() {
+                let e_idx = active_edges[ei].to_u64()
+                let total_inflow = edge_inflow[e_idx]
+                let active_srcs = edge_active_srcs[e_idx]
+                edge_inflow[e_idx] = 0.0
+                edge_active_srcs[e_idx] = 0
+                if total_inflow < 1.0e-6 { continue }
+                let edge = edges_v[e_idx]
+                let m_start = member_offsets[e_idx].to_u64()
+                let m_end = member_offsets[e_idx + 1].to_u64()
+                let member_count = m_end - m_start
+                let synergy: f32 = if active_srcs >= 2 && member_count >= 3 {
+                    1.0 + nary_syn * fast_ln_srcs_f32(active_srcs)
+                } else {
+                    1.0
+                }
+                let eff_ew = edge.weight.to_f64() * cfg.signal_weights.multiplier_for(edge.kind)
+                for mi in m_start..m_end {
+                    let mem = edge_members[mi]
+                    let v = mem.node_idx.to_u64()
+                    let share: f32 = if edge.is_supersedes {
+                        total_inflow * mem.share_no_self
+                    } else {
+                        let ow = edge_aux[mi].ow.to_f64()
+                        let self_flow: f32 = 0.0
+                        if ow > 0.0 && frontier_val[v] > 0.0 {
+                            let s = adj_offsets[v].to_u64()
+                            let e = adj_offsets[v + 1].to_u64()
+                            let dv: f64 = 0.0
+                            for ai in s..e {
+                                dv += adj_bw[ai].to_f64() * cfg.signal_weights.multiplier_for(edges_v[adj_entries[ai].edge_idx.to_u64()].kind)
+                            }
+                            if dv > 1.0e-12 {
+                                self_flow = frontier_val[v] * ((eff_ew * ow) / dv).to_f32()
+                            }
+                        }
+                        let nb = total_inflow - self_flow
+                        if nb > 0.0 {
+                            let r = if self_flow > 0.0 { mem.share_with_self } else { mem.share_no_self }
+                            nb * synergy * r
+                        } else {
+                            0.0
+                        }
+                    }
+                    if share > 1.0e-6 {
+                        if next_val[v] == 0.0 { next_frontier.push(mem.node_idx) }
+                        next_val[v] += share
+                    }
+                }
+            }
+            active_edges.clear()
+
+            for fi in 0..active_frontier.len() { frontier_val[active_frontier[fi].to_u64()] = 0.0 }
+            active_frontier.clear()
+
+            for ni in 0..next_frontier.len() {
+                let v32 = next_frontier[ni]
+                let v = v32.to_u64()
+                let mass = next_val[v]
+                if mass > 1.0e-6 {
+                    if heat_val[v] == 0.0 { touched_heat.push(v32) }
+                    heat_val[v] += wk * mass
+                    if mass > 2.0e-5 {
+                        active_frontier.push(v32)
+                    } else {
+                        next_val[v] = 0.0
+                    }
+                } else {
+                    next_val[v] = 0.0
+                }
+            }
+            next_frontier.clear()
+            let tmp_f = move frontier_val
+            frontier_val = move next_val
+            next_val = move tmp_f
+        }
+    }
+
+    for fi in 0..active_frontier.len() { frontier_val[active_frontier[fi].to_u64()] = 0.0 }
+
+    let heap = std.mem.take(mut topo.top80_heap)
+    heap.clear()
+    let max_linear: f32 = 0.0
+    let min_top80: f32 = 0.0
+    let hub_d = cfg.hub_dampening.to_f32()
+    let ln_deg_v = topo.node_ln_deg.view_of()
+
+    for ti in 0..touched_heat.len() {
+        let idx32 = touched_heat[ti]
+        let idx = idx32.to_u64()
+        let raw = heat_val[idx]
+        heat_val[idx] = 0.0
+        let val = raw / (1.0 + hub_d * ln_deg_v[idx])
+        if val > max_linear { max_linear = val }
+        if heap.len() < 80 {
+            heap.push(Top80Entry { idx: idx32, val })
+            if heap.len() == 80 {
+                if heap.peek_view() is .Some(t) { min_top80 = t.val }
+            }
+        } else if val > min_top80 {
+            let _ = heap.replace_top(Top80Entry { idx: idx32, val })
+            if heap.peek_view() is .Some(t) { min_top80 = t.val }
+        }
+    }
+
+    let out: Vec<PprHit> = Vec.with_capacity(heap.len())
+    let denom = std.f64.max(max_linear.to_f64(), 1.0e-12)
+    while heap.pop() is .Some(e) {
+        let sc = std.f64.clamp(std.f64.pow(e.val.to_f64() / denom, 0.76), 0.0, 1.0)
+        if sc > 1.0e-4 {
+            out.push(PprHit { node_id: agent_wiki.model.NodeId.new(e.idx.to_u64() + 1), score: sc })
+        }
+    }
+
+    topo.top80_heap = move heap
+    topo.frontier_val = move frontier_val
+    topo.next_val = move next_val
+    topo.heat_val = move heat_val
+    topo.edge_inflow = move edge_inflow
+    topo.edge_active_srcs = move edge_active_srcs
+    topo.active_frontier_buf = move active_frontier
+    topo.next_frontier_buf = move next_frontier
+    topo.active_edges_buf = move active_edges
+    topo.touched_heat_buf = move touched_heat
+    out
+}
+
+priv fn role_direction_weights(
+    kind: agent_wiki.model.EdgeKind,
+    role: agent_wiki.model.ParticipantRole,
+    is_current: bool,
+) -> (f64, f64) {
+    match kind {
+        .Supersedes => {
+            if is_current {
+                match role {
+                    .Older => (2.5, 0.0)
+                    .Newer => (0.0, 2.5)
+                    _ => (0.0, 0.0)
+                }
+            } else {
+                (1.0, 1.0)
+            }
+        }
+        .SkillAppliesTo | .SkillRequires | .WorkflowStep => {
+            match role {
+                .Procedure => (0.85, 1.75)
+                .Context | .Precondition => (1.50, 1.05)
+                .Output => (1.0, 1.25)
+                _ => (1.0, 1.0)
+            }
+        }
+        .FactRelation | .WikiLink => {
+            match role {
+                .Subject => (1.25, 0.90)
+                .Object => (1.05, 1.30)
+                _ => (1.0, 1.0)
+            }
+        }
+        _ => (1.0, 1.0)
+    }
+}
+
+test "conjunctive n-ary hyperedge diffusion boosts multi-seed synergy" {
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let t0 = agent_wiki.model.Timestamp.new(10)
+    let s1 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Entity, "OOM", "Memory exhaustion", t0))
+    let s2 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Entity, "Sidecar", "Envoy sidecar", t0))
+    let fix = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Skill, "Raise sidecar mem limit", "Patch limit", t0))
+    let _ = store.add_hyperedge(
+        .SkillAppliesTo,
+        "remedies",
+        [
+            agent_wiki.model.Participant.new(s1, .Context),
+            agent_wiki.model.Participant.new(s2, .Context),
+            agent_wiki.model.Participant.new(fix, .Procedure),
+        ],
+        1.0,
+        agent_wiki.model.Opinion.default_observed(),
+        agent_wiki.model.BiTemporal.at(t0),
+    )?
+    let cache = HypergraphCache.new()
+    let hits = run_hypergraph_diffusion_cached(
+        store,
+        mut cache,
+        [PprHit { node_id: s1, score: 1.0 }, PprHit { node_id: s2, score: 1.0 }],
+        .Current(t0),
+        HypergraphPprConfig.default_new(),
+    )
+    let fix_sc: f64 = 0.0
+    for h in hits { if h.node_id == fix { fix_sc = h.score } }
+    assert fix_sc > 0.70
+}

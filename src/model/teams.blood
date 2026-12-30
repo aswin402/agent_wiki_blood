@@ -1,0 +1,145 @@
+namespace agent_wiki.model
+
+/// Enterprise RBAC role within a team (`Owner > Admin > Member`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum TeamRole {
+    Member
+    Admin
+    Owner
+}
+
+pub fn TeamRole.as_str(r: TeamRole) -> str {
+    match r {
+        .Member => "member"
+        .Admin => "admin"
+        .Owner => "owner"
+    }
+}
+
+pub fn TeamRole.can_manage_members(r: TeamRole) -> bool {
+    r is .Owner | .Admin
+}
+
+pub fn TeamRole.can_manage_owners(r: TeamRole) -> bool {
+    r is .Owner
+}
+
+pub struct TeamRecord {
+    pub team_id: str
+    pub name: str
+    pub members: Map<str, TeamRole>
+    pub shared_node_sets: Set<str>
+    pub created_at: Timestamp
+}
+
+pub struct FixedAssetBinding {
+    pub agent_id: str
+    pub team_id: Option<str>
+    pub bound_node_sets: Set<str>
+    pub bound_skill_ids: Set<NodeId>
+    pub bound_project_scopes: Set<str>
+    pub updated_at: Timestamp
+}
+
+pub struct TeamRegistry {
+    pub teams: Map<str, TeamRecord>
+    pub bindings: Map<str, FixedAssetBinding>
+}
+
+pub fn TeamRegistry.new() -> TeamRegistry {
+    TeamRegistry { teams: Map.new(), bindings: Map.new() }
+}
+
+pub fn TeamRegistry.is_empty(reg: TeamRegistry) -> bool {
+    reg.teams.is_empty() && reg.bindings.is_empty()
+}
+
+pub fn TeamRegistry.create_team(
+    mut reg: TeamRegistry,
+    team_id: str,
+    name: str,
+    owner_id: str,
+    now: Timestamp,
+) fails { agent_wiki.WikiError } {
+    let tid = std.text.ascii_lower_str(team_id.trim())
+    let owner = std.text.ascii_lower_str(owner_id.trim())
+    if tid.is_empty() || owner.is_empty() {
+        fail agent_wiki.WikiError.InvalidInput("team_id and owner_id must be non-empty")
+    }
+    let display = if name.trim_view().is_empty() { tid.clone() } else { name.trim() }
+    let idx = reg.teams.ensure(
+        tid.clone(),
+        TeamRecord {
+            team_id: tid,
+            name: display.clone(),
+            members: Map.new(),
+            shared_node_sets: Set.new(),
+            created_at: now,
+        },
+    )
+    reg.teams.with_value_mut(idx) { mut team =>
+        team.name = display.clone()
+        team.members.insert(owner.clone(), .Owner)
+    }
+}
+
+pub fn TeamRegistry.add_member(
+    mut reg: TeamRegistry,
+    team_id: str,
+    actor_id: str,
+    member_id: str,
+    role: TeamRole,
+) fails { agent_wiki.WikiError } {
+    let tid = std.text.ascii_lower_str(team_id.trim())
+    let actor = std.text.ascii_lower_str(actor_id.trim())
+    let member = std.text.ascii_lower_str(member_id.trim())
+    if member.is_empty() {
+        fail agent_wiki.WikiError.InvalidInput("member_id must be non-empty")
+    }
+    let .Some(idx) = reg.teams.index_of_str_opt(tid) else {
+        fail agent_wiki.WikiError.InvalidInput("team '$tid' not found")
+    }
+    let actor_role: Option<TeamRole> = if reg.teams.get_view(tid) is .Some(t) {
+        t.members.get_cloned(actor)
+    } else {
+        .None
+    }
+    let .Some(ar) = actor_role else {
+        fail agent_wiki.WikiError.InvalidInput("actor '$actor' not in team '$tid'")
+    }
+    if !ar.can_manage_members() {
+        fail agent_wiki.WikiError.InvalidInput("actor '$actor' lacks permission to manage members")
+    }
+    if role == .Owner && !ar.can_manage_owners() {
+        fail agent_wiki.WikiError.InvalidInput("only Owner may grant Owner role")
+    }
+    reg.teams.with_value_mut(idx) { mut team =>
+        team.members.insert(member.clone(), role)
+    }
+}
+
+pub fn TeamRegistry.agent_role(reg: TeamRegistry, team_id: str, agent_id: str) -> Option<TeamRole> {
+    let tid = std.text.ascii_lower_str(team_id.trim())
+    let aid = std.text.ascii_lower_str(agent_id.trim())
+    if reg.teams.get_view(tid) is .Some(t) {
+        t.members.get_cloned(aid)
+    } else {
+        .None
+    }
+}
+
+pub fn TeamRegistry.is_team_member(reg: TeamRegistry, team_id: str, agent_id: str) -> bool {
+    reg.agent_role(team_id, agent_id) is .Some(_)
+}
+
+test "team rbac role hierarchy" {
+    let reg = TeamRegistry.new()
+    reg.create_team("core-eng", "Core Engineering", "alice", Timestamp.new(100))?
+    reg.add_member("core-eng", "alice", "bob", .Admin)?
+    reg.add_member("core-eng", "bob", "charlie", .Member)?
+    let bad1 = try reg.add_member("core-eng", "charlie", "dave", .Member)
+    assert bad1.is_err()
+    let bad2 = try reg.add_member("core-eng", "bob", "dave", .Owner)
+    assert bad2.is_err()
+    assert reg.agent_role("core-eng", "bob") == .Some(.Admin)
+}

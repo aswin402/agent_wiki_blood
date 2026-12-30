@@ -1,0 +1,180 @@
+namespace agent_wiki.model
+
+const PRIOR_WEIGHT: f64 = 2.0
+
+/// Trust tier of an information source, mapped to a Subjective Logic trust opinion.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SourceTrust {
+    VerifiedTest
+    HumanSpec
+    CuratedWiki
+    AgentObserved
+    AgentInferred
+    Unverified
+}
+
+pub fn SourceTrust.trust_opinion(trust: SourceTrust) -> Opinion {
+    match trust {
+        .VerifiedTest => Opinion { belief: 0.96, disbelief: 0.01, uncertainty: 0.03, base_rate: 0.5 }
+        .HumanSpec => Opinion { belief: 0.92, disbelief: 0.02, uncertainty: 0.06, base_rate: 0.5 }
+        .CuratedWiki => Opinion { belief: 0.82, disbelief: 0.03, uncertainty: 0.15, base_rate: 0.5 }
+        .AgentObserved => Opinion { belief: 0.72, disbelief: 0.05, uncertainty: 0.23, base_rate: 0.5 }
+        .AgentInferred => Opinion { belief: 0.45, disbelief: 0.10, uncertainty: 0.45, base_rate: 0.5 }
+        .Unverified => Opinion { belief: 0.20, disbelief: 0.15, uncertainty: 0.65, base_rate: 0.5 }
+    }
+}
+
+pub fn SourceTrust.authority_rank(trust: SourceTrust) -> u8 {
+    match trust {
+        .VerifiedTest => 5
+        .HumanSpec => 4
+        .CuratedWiki => 3
+        .AgentObserved => 2
+        .AgentInferred => 1
+        .Unverified => 0
+    }
+}
+
+pub fn SourceTrust.as_str(trust: SourceTrust) -> str {
+    match trust {
+        .VerifiedTest => "verified_test"
+        .HumanSpec => "human_spec"
+        .CuratedWiki => "curated_wiki"
+        .AgentObserved => "agent_observed"
+        .AgentInferred => "agent_inferred"
+        .Unverified => "unverified"
+    }
+}
+
+pub fn SourceTrust.parse_str(raw: str) -> SourceTrust {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "verified_test" | "verified" => .VerifiedTest
+        "human_spec" | "human" => .HumanSpec
+        "curated_wiki" | "curated" => .CuratedWiki
+        "agent_observed" | "observed" => .AgentObserved
+        "agent_inferred" | "inferred" => .AgentInferred
+        _ => .Unverified
+    }
+}
+
+/// Jøsang Subjective Logic binomial opinion `omega = (b, d, u, a)` with `b + d + u = 1`.
+@derive(Copy, Eq, Show)
+pub struct Opinion {
+    pub belief: f64
+    pub disbelief: f64
+    pub uncertainty: f64
+    pub base_rate: f64
+}
+
+pub fn Opinion.new(belief: f64, disbelief: f64, uncertainty: f64, base_rate: f64) -> Opinion {
+    let b = std.f64.max(belief, 0.0)
+    let d = std.f64.max(disbelief, 0.0)
+    let u = std.f64.max(uncertainty, 0.0)
+    let sum = b + d + u
+    let a = std.f64.clamp(base_rate, 0.0, 1.0)
+    if sum <= std.f64.EPSILON {
+        Opinion { belief: 0.0, disbelief: 0.0, uncertainty: 1.0, base_rate: a }
+    } else {
+        Opinion { belief: b / sum, disbelief: d / sum, uncertainty: u / sum, base_rate: a }
+    }
+}
+
+pub fn Opinion.default_observed() -> Opinion {
+    Opinion.from_source(.AgentObserved, 0.80)
+}
+
+pub fn Opinion.vacuous(base_rate: f64) -> Opinion {
+    Opinion { belief: 0.0, disbelief: 0.0, uncertainty: 1.0, base_rate: std.f64.clamp(base_rate, 0.0, 1.0) }
+}
+
+pub fn Opinion.from_evidence(pos: f64, neg: f64, base_rate: f64) -> Opinion {
+    let r = std.f64.max(pos, 0.0)
+    let s = std.f64.max(neg, 0.0)
+    let denom = r + s + PRIOR_WEIGHT
+    Opinion.new(r / denom, s / denom, PRIOR_WEIGHT / denom, base_rate)
+}
+
+pub fn Opinion.from_source(trust: SourceTrust, claim_confidence: f64) -> Opinion {
+    let c = std.f64.clamp(claim_confidence, 0.05, 0.99)
+    let raw_claim = Opinion.new(c, 0.0, 1.0 - c, 0.5)
+    trust.trust_opinion().trust_discount(raw_claim)
+}
+
+/// Projected probability `P(omega) = b + a * u`.
+pub fn Opinion.projected_probability(op: Opinion) -> f64 {
+    std.f64.clamp(op.belief + op.base_rate * op.uncertainty, 0.0, 1.0)
+}
+
+/// Epistemic dominance score combining committed belief, certainty, and projection.
+pub fn Opinion.epistemic_strength(op: Opinion) -> f64 {
+    let certainty = 1.0 - op.uncertainty
+    let proj = op.projected_probability()
+    0.55 * op.belief + 0.30 * proj * certainty + 0.15 * proj - 0.45 * op.disbelief
+}
+
+/// Trust discounting operator `omega_A^X = omega_A^B (x) omega_B^X`.
+pub fn Opinion.trust_discount(op: Opinion, target: Opinion) -> Opinion {
+    let b = op.belief * target.belief
+    let d = op.belief * target.disbelief
+    let u = op.disbelief + op.uncertainty + op.belief * target.uncertainty
+    Opinion.new(b, d, u, target.base_rate)
+}
+
+/// Cumulative belief fusion `omega_1 (+) omega_2` for independent corroborating evidence.
+pub fn Opinion.cumulative_fuse(a: Opinion, b: Opinion) -> Opinion {
+    let kappa = a.uncertainty + b.uncertainty - a.uncertainty * b.uncertainty
+    if kappa <= 1e-12 {
+        Opinion.new(
+            0.5 * (a.belief + b.belief),
+            0.5 * (a.disbelief + b.disbelief),
+            0.0,
+            0.5 * (a.base_rate + b.base_rate),
+        )
+    } else {
+        let bel = (a.belief * b.uncertainty + b.belief * a.uncertainty) / kappa
+        let dis = (a.disbelief * b.uncertainty + b.disbelief * a.uncertainty) / kappa
+        let unc = (a.uncertainty * b.uncertainty) / kappa
+        let denom_a = a.uncertainty + b.uncertainty - 2.0 * a.uncertainty * b.uncertainty
+        let br = if std.f64.abs(denom_a) > 1e-12 {
+            (a.base_rate * b.uncertainty + b.base_rate * a.uncertainty - (a.base_rate + b.base_rate) * a.uncertainty * b.uncertainty) / denom_a
+        } else {
+            0.5 * (a.base_rate + b.base_rate)
+        }
+        Opinion.new(bel, dis, unc, br)
+    }
+}
+
+/// Weakens an opinion when contradicted by an opposing claim.
+pub fn Opinion.penalize_contradiction(op: Opinion, opponent: Opinion) -> Opinion {
+    let b = std.f64.max(op.belief - 0.25 * opponent.belief, 0.0)
+    let d = std.f64.min(op.disbelief + 0.35 * opponent.belief, 0.95)
+    let u = std.f64.max(1.0 - b - d, 0.05)
+    Opinion.new(b, d, u, op.base_rate)
+}
+
+/// Degree of epistemic opposition between two mutually exclusive competing opinions.
+pub fn Opinion.opposition_conflict(a: Opinion, b: Opinion) -> f64 {
+    let both_certain = (1.0 - a.uncertainty) * (1.0 - b.uncertainty)
+    let mutual_belief = a.belief * b.belief
+    std.f64.clamp(0.5 * both_certain + 0.5 * mutual_belief, 0.0, 1.0)
+}
+
+test "subjective logic invariants" {
+    let trust = SourceTrust.HumanSpec.trust_opinion()
+    let claim = Opinion.from_evidence(8.0, 1.0, 0.5)
+    let disc = trust.trust_discount(claim)
+    let sum = disc.belief + disc.disbelief + disc.uncertainty
+    assert std.f64.abs(sum - 1.0) < 1e-9
+    assert disc.uncertainty >= claim.uncertainty
+
+    let a = Opinion.from_source(.AgentObserved, 0.8)
+    let b = Opinion.from_source(.AgentObserved, 0.8)
+    let fused = a.cumulative_fuse(b)
+    assert fused.uncertainty < a.uncertainty
+    assert fused.belief > a.belief
+
+    let verified = Opinion.from_source(.VerifiedTest, 0.95)
+    let rumor = Opinion.from_source(.Unverified, 0.95)
+    assert verified.epistemic_strength() > rumor.epistemic_strength() + 0.4
+}

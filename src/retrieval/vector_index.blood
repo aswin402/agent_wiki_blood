@@ -1,0 +1,893 @@
+namespace agent_wiki.retrieval
+
+/// Hyperparameters for `HnswIndex` and `Rabitq4BitHnswIndex`.
+@derive(Copy, Eq, Show)
+pub struct HnswConfig {
+    pub m: u64
+    pub m_max0: u64
+    pub ef_construction: u64
+    pub ef_search: u64
+}
+
+pub fn HnswConfig.default_new() -> HnswConfig {
+    HnswConfig { m: 12, m_max0: 24, ef_construction: 48, ef_search: 48 }
+}
+
+@derive(Copy)
+struct MaxSlot {
+    sim: f32
+    slot: u32
+}
+
+impl Eq for MaxSlot {
+    fn eq(a: MaxSlot, b: MaxSlot) -> bool {
+        a.slot == b.slot && a.sim.to_bits() == b.sim.to_bits()
+    }
+}
+
+impl Ord for MaxSlot {
+    fn cmp(a: MaxSlot, b: MaxSlot) -> Ordering {
+        if a.sim < b.sim { .Less }
+        else if a.sim > b.sim { .Greater }
+        else if a.slot < b.slot { .Greater }
+        else if a.slot > b.slot { .Less }
+        else { .Equal }
+    }
+    fn unordered(v: MaxSlot) -> bool { v.sim != v.sim }
+}
+
+@derive(Copy)
+struct MinSlot {
+    sim: f32
+    slot: u32
+}
+
+impl Eq for MinSlot {
+    fn eq(a: MinSlot, b: MinSlot) -> bool {
+        a.slot == b.slot && a.sim.to_bits() == b.sim.to_bits()
+    }
+}
+
+impl Ord for MinSlot {
+    fn cmp(a: MinSlot, b: MinSlot) -> Ordering {
+        if a.sim < b.sim { .Greater }
+        else if a.sim > b.sim { .Less }
+        else if a.slot < b.slot { .Less }
+        else if a.slot > b.slot { .Greater }
+        else { .Equal }
+    }
+    fn unordered(v: MinSlot) -> bool { v.sim != v.sim }
+}
+
+/// Hardware AVX-512 VNNI `VPDPBUSD` (`std.simd.u8x64.usdot`) unsigned-by-signed dot product!
+/// Given `u_slab` containing `(a_i + 128) as u8` and signed `b_i8` with precomputed `b_sum_128 = 128 * sum(b_i8)`:
+/// `sum(a_i * b_i) = sum(u_i * b_i) - b_sum_128` -> **ONE single `VPDPBUSD` instruction for 64d!!**
+@inline(always)
+pub fn int8_usdot_shifted_simd(u_slab: [u8], u_off: u64, b_i8: [i8], b_sum_128: i32, dim: u64) -> i32 {
+    if dim == 64 {
+        let vu = std.simd.u8x64.load_slice(u_slab, u_off)
+        let vb = std.simd.i8x64.load_slice(b_i8, 0)
+        let acc = std.simd.u8x64.usdot(std.simd.i32x16.splat(0), vu, vb)
+        return std.simd.i32x16.reduce_add(acc) - b_sum_128
+    }
+    let acc16 = std.simd.i32x16.splat(0)
+    let i: u64 = 0
+    while i + 64 <= dim {
+        let vu = std.simd.u8x64.load_slice(u_slab, u_off + i)
+        let vb = std.simd.i8x64.load_slice(b_i8, i)
+        acc16 = std.simd.u8x64.usdot(acc16, vu, vb)
+        i += 64
+    }
+    let dot = std.simd.i32x16.reduce_add(acc16)
+    if i + 32 <= dim {
+        let vu32 = std.simd.u8x32.load_slice(u_slab, u_off + i)
+        let vb32 = std.simd.i8x32.load_slice(b_i8, i)
+        dot += std.simd.i32x8.reduce_add(std.simd.u8x32.usdot(std.simd.i32x8.splat(0), vu32, vb32))
+        i += 32
+    }
+    if i + 16 <= dim {
+        let vu16 = std.simd.u8x16.load_slice(u_slab, u_off + i)
+        let vb16 = std.simd.i8x16.load_slice(b_i8, i)
+        dot += std.simd.i32x4.reduce_add(std.simd.u8x16.usdot(std.simd.i32x4.splat(0), vu16, vb16))
+        i += 16
+    }
+    while i < dim {
+        dot += u_slab[u_off + i].to_i32() * b_i8[i].to_i32()
+        i += 1
+    }
+    dot - b_sum_128
+}
+
+/// Hardware `i8x16.sdot` SIMD inner product over two signed `i8` slices at offsets `a_off`, `b_off`.
+pub fn int8_dot_simd(a: [i8], a_off: u64, b: [i8], b_off: u64, dim: u64) -> i32 {
+    let acc = std.simd.i32x4.splat(0)
+    let i: u64 = 0
+    while i + 16 <= dim {
+        let va = std.simd.i8x16.load_slice(a, a_off + i)
+        let vb = std.simd.i8x16.load_slice(b, b_off + i)
+        acc = std.simd.i8x16.sdot(acc, va, vb)
+        i += 16
+    }
+    let dot = std.simd.i32x4.reduce_add(acc)
+    while i < dim {
+        dot += a[a_off + i].to_i32() * b[b_off + i].to_i32()
+        i += 1
+    }
+    dot
+}
+
+/// Quantizes an FP32 vector symmetrically into `i8` (`[-127, 127]`) and returns `(scale, sum_128)`.
+pub fn quantize_f32_into_i8_with_sum(raw: [f32], mut dst: Vec<i8>) -> (f32, i32) {
+    let n = raw.len()
+    let norm_sq: f32 = 0.0
+    for i in 0..n { norm_sq += raw[i] * raw[i] }
+    if norm_sq <= 1.0e-12 || n == 0 {
+        for _ in 0..n { dst.push(0) }
+        return (0.0, 0)
+    }
+    let inv_norm = 1.0 / std.f32.sqrt(norm_sq)
+    let max_abs: f32 = 0.0
+    for i in 0..n {
+        let nv = std.f32.abs(raw[i] * inv_norm)
+        if nv > max_abs { max_abs = nv }
+    }
+    if max_abs <= 1.0e-12 {
+        for _ in 0..n { dst.push(0) }
+        return (0.0, 0)
+    }
+    let scale = max_abs / 127.0
+    let inv_scale = 127.0 / max_abs
+    let sum_q: i32 = 0
+    for i in 0..n {
+        let q = std.f32.clamp(std.f32.round(raw[i] * inv_norm * inv_scale), -127.0, 127.0).to_i32()
+        sum_q += q
+        dst.push(q.to_i8())
+    }
+    (scale, sum_q * 128)
+}
+
+/// Quantizes an FP32 vector symmetrically into `+128`-shifted `u8` (`[1..255]`) in `dst_u8`,
+/// plus exact signed `i8` into `dst_i8` if needed, returning `(scale, sum_128)`.
+priv fn quantize_f32_into_u8_slab(raw: [f32], mut dst_u8: Vec<u8>, mut dst_i8: Vec<i8>) -> (f32, i32) {
+    let n = raw.len()
+    let norm_sq: f32 = 0.0
+    for i in 0..n { norm_sq += raw[i] * raw[i] }
+    if norm_sq <= 1.0e-12 || n == 0 {
+        for _ in 0..n {
+            dst_u8.push(128)
+            dst_i8.push(0)
+        }
+        return (0.0, 0)
+    }
+    let inv_norm = 1.0 / std.f32.sqrt(norm_sq)
+    let max_abs: f32 = 0.0
+    for i in 0..n {
+        let nv = std.f32.abs(raw[i] * inv_norm)
+        if nv > max_abs { max_abs = nv }
+    }
+    if max_abs <= 1.0e-12 {
+        for _ in 0..n {
+            dst_u8.push(128)
+            dst_i8.push(0)
+        }
+        return (0.0, 0)
+    }
+    let scale = max_abs / 127.0
+    let inv_scale = 127.0 / max_abs
+    let sum_q: i32 = 0
+    for i in 0..n {
+        let q = std.f32.clamp(std.f32.round(raw[i] * inv_norm * inv_scale), -127.0, 127.0).to_i32()
+        sum_q += q
+        dst_u8.push((q + 128).to_u8())
+        dst_i8.push(q.to_i8())
+    }
+    (scale, sum_q * 128)
+}
+
+@overflow(wrap)
+priv fn splitmix64_hnsw(x_in: u64) -> u64 {
+    let x = x_in + 0x9E37_79B9_7F4A_7C15
+    x = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    x ^ (x >> 31)
+}
+
+@overflow(wrap)
+priv fn hnsw_level_seed(id_raw: u64, slot: u64) -> u64 {
+    id_raw * 0x9E37_79B9_7F4A_7C15 + slot + 1
+}
+
+@overflow(wrap)
+priv fn embed_mix_seed(h: u64, k: u64) -> u64 {
+    h + k * 0x9E37_79B9_7F4A_7C15 + 1
+}
+
+priv fn random_level(seed: u64, m: u64) -> u64 {
+    let h = splitmix64_hnsw(seed)
+    let u = ((h >> 11).to_f64() + 1.0) / 9007199254740993.0
+    let ml = 1.0 / std.f64.ln(std.f64.max(m.to_f64(), 2.0))
+    let lv = (-std.f64.ln(u) * ml).to_u64()
+    if lv > 12 { 12 } else { lv }
+}
+
+/// Hardware AVX-512 VNNI (`VPDPBUSD`) Flat-Slab `Int8`-Quantized HNSW Vector ANN Index!
+///
+/// Architectural wins over `agent_wiki_rs`:
+/// - **Single-Instruction 64d Dot Product (`u8x64.usdot` -> `VPDPBUSD`!)** with query held in ONE ZMM register!
+/// - **Flat Contiguous `layer0_slab: Vec<u32>`** (fixed stride `m_max0 + 1`: ZERO nested Vec chasing on Layer 0!).
+/// - **Flat Contiguous `vec_slab_u8: Vec<u8>`** (1 cache line per 64d vector -> sequential L1/L2 prefetch!).
+/// - **Zero-alloc query search** via reusable `cand_heap`, `res_heap`, `q_i8_buf`, `visited` epoch stamps!
+/// - **Fixes `agent_wiki_rs` `remove()` entry-point bug:** re-elects active max-layer entry point!
+pub struct HnswIndex {
+    pub cfg: HnswConfig
+    pub dim: u64
+    pub stride0: u64
+    pub node_ids: Vec<agent_wiki.model.NodeId>
+    pub scales: Vec<f32>
+    pub deleted: Vec<bool>
+    pub levels: Vec<u8>
+    /// Flat contiguous `slot * dim .. (slot + 1) * dim` `+128`-shifted `u8` vectors (for `VPDPBUSD`)!
+    pub vec_slab_u8: Vec<u8>
+    /// Flat contiguous Layer-0 adjacency: `layer0[slot * stride0] = deg`, followed by `deg` neighbor slots!
+    pub layer0: Vec<u32>
+    /// Upper-layer (`layer >= 1`) neighbors ONLY (`upper_neighbors[slot][layer - 1]`).
+    pub upper_neighbors: Vec<Vec<Vec<u32>>>
+    pub id_to_slot: Map<u64, u32>
+    pub entry_point: Option<u32>
+    pub max_layer: u64
+    pub active_count: u64
+    visited: Vec<u32>
+    visit_epoch: u32
+    q_i8_buf: Vec<i8>
+    cand_heap: std.BinaryHeap<MaxSlot>
+    res_heap: std.BinaryHeap<MinSlot>
+}
+
+pub fn HnswIndex.new(cfg: HnswConfig) -> HnswIndex {
+    HnswIndex {
+        cfg,
+        dim: 0,
+        stride0: cfg.m_max0 + 1,
+        node_ids: [],
+        scales: [],
+        deleted: [],
+        levels: [],
+        vec_slab_u8: [],
+        layer0: [],
+        upper_neighbors: [],
+        id_to_slot: Map.new(),
+        entry_point: .None,
+        max_layer: 0,
+        active_count: 0,
+        visited: [],
+        visit_epoch: 0,
+        q_i8_buf: Vec.with_capacity(128),
+        cand_heap: std.BinaryHeap.with_capacity(128),
+        res_heap: std.BinaryHeap.with_capacity(128),
+    }
+}
+
+pub fn HnswIndex.len(idx: HnswIndex) -> u64 { idx.active_count }
+pub fn HnswIndex.is_empty(idx: HnswIndex) -> bool { idx.active_count == 0 }
+
+pub fn HnswIndex.quantized_payload_bytes(idx: HnswIndex) -> u64 {
+    idx.active_count * (idx.dim + 4)
+}
+
+priv fn HnswIndex.next_epoch(mut idx: HnswIndex) -> u32 {
+    if idx.visit_epoch == std.u32.MAX {
+        for i in 0..idx.visited.len() { idx.visited[i] = 0 }
+        idx.visit_epoch = 1
+    } else {
+        idx.visit_epoch += 1
+    }
+    idx.visit_epoch
+}
+
+priv fn HnswIndex.sim_query_slot(idx: HnswIndex, q_i8: [i8], q_sum_128: i32, q_scale: f32, slot: u64) -> f32 {
+    let s2 = idx.scales[slot]
+    if q_scale == 0.0 || s2 == 0.0 { return 0.0 }
+    let dot = int8_usdot_shifted_simd(idx.vec_slab_u8.view_of(), slot * idx.dim, q_i8, q_sum_128, idx.dim)
+    dot.to_f32() * s2
+}
+
+priv fn HnswIndex.sim_slots(idx: HnswIndex, a: u64, b: u64) -> f32 {
+    let sa = idx.scales[a]
+    let sb = idx.scales[b]
+    if sa == 0.0 || sb == 0.0 { return 0.0 }
+    let slab = idx.vec_slab_u8.view_of()
+    let dim = idx.dim
+    let oa = a * dim
+    let ob = b * dim
+    let dot: i32 = 0
+    for i in 0..dim {
+        dot += (slab[oa + i].to_i32() - 128) * (slab[ob + i].to_i32() - 128)
+    }
+    dot.to_f32() * sa * sb
+}
+
+/// Inserts or updates a dense vector for `node_id`.
+pub fn HnswIndex.upsert(mut idx: HnswIndex, node_id: agent_wiki.model.NodeId, raw: [f32]) {
+    if raw.is_empty() { return }
+    if idx.dim == 0 { idx.dim = raw.len() }
+    if raw.len() != idx.dim { return }
+
+    if idx.id_to_slot.lookup(node_id.raw) is .Some(old_slot) {
+        let os = old_slot.to_u64()
+        if !idx.deleted[os] {
+            idx.deleted[os] = true
+            idx.active_count -= 1
+        }
+    }
+
+    let slot = idx.node_ids.len()
+    let slot32 = slot.to_u32()
+    let q_buf = std.mem.take(mut idx.q_i8_buf)
+    q_buf.clear()
+    let (scale, q_sum_128) = quantize_f32_into_u8_slab(raw, mut idx.vec_slab_u8, mut q_buf)
+    let lv = random_level(hnsw_level_seed(node_id.raw, slot), idx.cfg.m)
+
+    // Reserve flat Layer-0 row (`stride0` entries initialized to 0).
+    for _ in 0..idx.stride0 { idx.layer0.push(0) }
+    let upper: Vec<Vec<u32>> = Vec.with_capacity(lv)
+    for _ in 0..lv { upper.push([]) }
+
+    idx.node_ids.push(node_id)
+    idx.scales.push(scale)
+    idx.deleted.push(false)
+    idx.levels.push(lv.to_u8())
+    idx.upper_neighbors.push(move upper)
+    idx.visited.push(0)
+    idx.id_to_slot.insert(node_id.raw, slot32)
+    idx.active_count += 1
+
+    let .Some(ep32) = idx.entry_point else {
+        idx.entry_point = .Some(slot32)
+        idx.max_layer = lv
+        idx.q_i8_buf = move q_buf
+        return
+    }
+
+    let q_view = q_buf.view_of()
+    let curr = ep32.to_u64()
+    let curr_sim = idx.sim_query_slot(q_view, q_sum_128, scale, curr)
+    if idx.max_layer > lv {
+        let l = idx.max_layer
+        while l > lv {
+            loop () {
+                let improved = false
+                if l <= idx.upper_neighbors[curr].len() {
+                    let nbs = idx.upper_neighbors[curr][l - 1].view_of()
+                    for ni in 0..nbs.len() {
+                        let nb = nbs[ni].to_u64()
+                        let s = idx.sim_query_slot(q_view, q_sum_128, scale, nb)
+                        if s > curr_sim {
+                            curr_sim = s
+                            curr = nb
+                            improved = true
+                        }
+                    }
+                }
+                if !improved { break }
+            }
+            l -= 1
+        }
+    }
+
+    let top_l = if lv < idx.max_layer { lv } else { idx.max_layer }
+    let l = top_l
+    loop () {
+        let cands = if l == 0 {
+            idx.search_layer0_fast(q_view, q_sum_128, scale, curr, idx.cfg.ef_construction)
+        } else {
+            idx.search_upper_layer(q_view, q_sum_128, scale, curr, idx.cfg.ef_construction, l)
+        }
+        if !cands.is_empty() { curr = cands[0].slot.to_u64() }
+        let m_lim = if l == 0 { idx.cfg.m_max0 } else { idx.cfg.m }
+        let lim = if cands.len() > m_lim { m_lim } else { cands.len() }
+
+        if l == 0 {
+            let chosen = idx.select_neighbors_heuristic(cands, m_lim, scale)
+            let base_s = slot * idx.stride0
+            let deg_s: u64 = 0
+            for ci in 0..chosen.len() {
+                let nb32 = chosen[ci]
+                let nb = nb32.to_u64()
+                if nb == slot { continue }
+                deg_s += 1
+                idx.layer0[base_s + deg_s] = nb32
+                idx.add_layer0_neighbor(nb, slot32, m_lim, ci < 2)
+            }
+            idx.layer0[base_s] = deg_s.to_u32()
+        } else {
+            let chosen = idx.select_neighbors_heuristic(cands, m_lim, scale)
+            for ci in 0..chosen.len() {
+                let nb32 = chosen[ci]
+                let nb = nb32.to_u64()
+                if nb == slot { continue }
+                idx.upper_neighbors[slot][l - 1].push(nb32)
+                if l <= idx.upper_neighbors[nb].len() && !idx.upper_neighbors[nb][l - 1].contains(slot32) {
+                    idx.upper_neighbors[nb][l - 1].push(slot32)
+                    if idx.upper_neighbors[nb][l - 1].len() > m_lim {
+                        idx.prune_upper_neighbors(nb, l - 1, m_lim, slot32, ci < 2)
+                    }
+                }
+            }
+        }
+        if l == 0 { break }
+        l -= 1
+    }
+
+    idx.q_i8_buf = move q_buf
+    if lv > idx.max_layer {
+        idx.entry_point = .Some(slot32)
+        idx.max_layer = lv
+    }
+}
+
+/// Malkov & Yashunin Algorithm 4: Diversity-preserving HNSW neighbor heuristic (keeps inter-cluster bridges!).
+priv fn HnswIndex.select_neighbors_heuristic(idx: HnswIndex, cands: Vec<MaxSlot>, max_deg: u64, sim_scale: f32) -> Vec<u32> {
+    if cands.len() <= max_deg {
+        let out: Vec<u32> = Vec.with_capacity(cands.len())
+        for c in cands { out.push(c.slot) }
+        return out
+    }
+    let chosen: Vec<u32> = Vec.with_capacity(max_deg)
+    let rejected: Vec<u32> = Vec.with_capacity(cands.len())
+    for c in cands {
+        if chosen.len() >= max_deg { break }
+        let cs = c.slot.to_u64()
+        let c_cos = c.sim * sim_scale
+        let diverse = true
+        for ch in chosen {
+            if idx.sim_slots(cs, ch.to_u64()) > c_cos {
+                diverse = false
+                break
+            }
+        }
+        if diverse {
+            chosen.push(c.slot)
+        } else {
+            rejected.push(c.slot)
+        }
+    }
+    for r in rejected {
+        if chosen.len() >= max_deg { break }
+        chosen.push(r)
+    }
+    chosen
+}
+
+priv fn HnswIndex.add_layer0_neighbor(mut idx: HnswIndex, slot: u64, nb32: u32, m_lim: u64, force_keep: bool) {
+    let base = slot * idx.stride0
+    let deg = idx.layer0[base].to_u64()
+    for i in 1..=deg {
+        if idx.layer0[base + i] == nb32 { return }
+    }
+    if deg < m_lim {
+        idx.layer0[base + deg + 1] = nb32
+        idx.layer0[base] = (deg + 1).to_u32()
+        return
+    }
+    let scored: Vec<MaxSlot> = Vec.with_capacity(deg + 1)
+    for i in 1..=deg {
+        let n = idx.layer0[base + i]
+        scored.push(MaxSlot { sim: idx.sim_slots(slot, n.to_u64()), slot: n })
+    }
+    scored.push(MaxSlot { sim: idx.sim_slots(slot, nb32.to_u64()), slot: nb32 })
+    scored.sort_by { a, b =>
+        if b.sim > a.sim { .Greater } else if b.sim < a.sim { .Less } else { .Equal }
+    }
+    let pruned = idx.select_neighbors_heuristic(scored, m_lim, 1.0)
+    if force_keep && !pruned.contains(nb32) && !pruned.is_empty() {
+        pruned[pruned.len() - 1] = nb32
+    }
+    let new_deg = pruned.len()
+    for i in 0..new_deg { idx.layer0[base + i + 1] = pruned[i] }
+    idx.layer0[base] = new_deg.to_u32()
+}
+
+priv fn HnswIndex.prune_upper_neighbors(mut idx: HnswIndex, slot: u64, ul: u64, m_lim: u64, new_nb: u32, force_keep: bool) {
+    let nbs = idx.upper_neighbors[slot][ul].clone()
+    let scored: Vec<MaxSlot> = Vec.with_capacity(nbs.len())
+    for nb32 in nbs {
+        scored.push(MaxSlot { sim: idx.sim_slots(slot, nb32.to_u64()), slot: nb32 })
+    }
+    scored.sort_by { a, b =>
+        if b.sim > a.sim { .Greater } else if b.sim < a.sim { .Less } else { .Equal }
+    }
+    let pruned = idx.select_neighbors_heuristic(scored, m_lim, 1.0)
+    if force_keep && !pruned.contains(new_nb) && !pruned.is_empty() {
+        pruned[pruned.len() - 1] = new_nb
+    }
+    idx.upper_neighbors[slot][ul] = move pruned
+}
+
+/// Tombstones `node_id` AND fixes `agent_wiki_rs`'s entry-point bug by re-electing an active entry point!
+pub fn HnswIndex.remove(mut idx: HnswIndex, node_id: agent_wiki.model.NodeId) -> bool {
+    let .Some(slot32) = idx.id_to_slot.lookup(node_id.raw) else { return false }
+    let sl = slot32.to_u64()
+    if idx.deleted[sl] { return false }
+    idx.deleted[sl] = true
+    idx.active_count -= 1
+    if idx.entry_point == .Some(slot32) {
+        let best_ep: Option<u32> = .None
+        let best_lv: u64 = 0
+        for i in 0..idx.node_ids.len() {
+            if !idx.deleted[i] {
+                let lv = idx.levels[i].to_u64()
+                if best_ep is .None || lv > best_lv {
+                    best_ep = .Some(i.to_u32())
+                    best_lv = lv
+                }
+            }
+        }
+        idx.entry_point = best_ep
+        idx.max_layer = best_lv
+    }
+    true
+}
+
+/// Ultra-fast Flat-Slab Layer-0 Beam Search with hoisted `VPDPBUSD` ZMM query register!
+priv fn HnswIndex.search_layer0_fast(
+    mut idx: HnswIndex,
+    q_i8: [i8],
+    q_sum_128: i32,
+    q_scale: f32,
+    entry: u64,
+    ef: u64,
+) -> Vec<MaxSlot> {
+    let epoch = idx.next_epoch()
+    let cands = std.mem.take(mut idx.cand_heap)
+    cands.clear()
+    let res = std.mem.take(mut idx.res_heap)
+    res.clear()
+
+    let slab = idx.vec_slab_u8.view_of()
+    let scales = idx.scales.view_of()
+    let l0 = idx.layer0.view_of()
+    let stride0 = idx.stride0
+    let dim = idx.dim
+    let is_64 = dim == 64
+
+    // Hoist the 64-byte query vector into ONE ZMM register for the entire HNSW search!
+    let q64 = if is_64 { std.simd.i8x64.load_slice(q_i8, 0) } else { std.simd.i8x64.splat(0) }
+    let zero16 = std.simd.i32x16.splat(0)
+
+    idx.visited[entry] = epoch
+    let es: f32 = if q_scale == 0.0 || scales[entry] == 0.0 {
+        0.0
+    } else if is_64 {
+        let dot = std.simd.i32x16.reduce_add(std.simd.u8x64.usdot(zero16, std.simd.u8x64.load_slice(slab, entry * 64), q64)) - q_sum_128
+        dot.to_f32() * scales[entry]
+    } else {
+        int8_usdot_shifted_simd(slab, entry * dim, q_i8, q_sum_128, dim).to_f32() * scales[entry]
+    }
+    cands.push(MaxSlot { sim: es, slot: entry.to_u32() })
+    res.push(MinSlot { sim: es, slot: entry.to_u32() })
+    let worst_res = es
+
+    while cands.pop() is .Some(top) {
+        if res.len() >= ef && top.sim < worst_res { break }
+        let base = top.slot.to_u64() * stride0
+        let deg = l0[base].to_u64()
+        for ni in 1..=deg {
+            let nb32 = l0[base + ni]
+            let nb = nb32.to_u64()
+            if idx.visited[nb] == epoch { continue }
+            idx.visited[nb] = epoch
+            let s2 = scales[nb]
+            let sim: f32 = if q_scale == 0.0 || s2 == 0.0 {
+                0.0
+            } else if is_64 {
+                let vu = std.simd.u8x64.load_slice(slab, nb * 64)
+                let dot = std.simd.i32x16.reduce_add(std.simd.u8x64.usdot(zero16, vu, q64)) - q_sum_128
+                dot.to_f32() * s2
+            } else {
+                int8_usdot_shifted_simd(slab, nb * dim, q_i8, q_sum_128, dim).to_f32() * s2
+            }
+            if res.len() < ef {
+                cands.push(MaxSlot { sim, slot: nb32 })
+                res.push(MinSlot { sim, slot: nb32 })
+                if res.peek_view() is .Some(w) { worst_res = w.sim }
+            } else if sim > worst_res {
+                cands.push(MaxSlot { sim, slot: nb32 })
+                let _ = res.replace_top(MinSlot { sim, slot: nb32 })
+                if res.peek_view() is .Some(w) { worst_res = w.sim }
+            }
+        }
+    }
+
+    let out: Vec<MaxSlot> = Vec.with_capacity(res.len())
+    while res.pop() is .Some(r) { out.push(MaxSlot { sim: r.sim, slot: r.slot }) }
+    let lo: u64 = 0
+    let hi = out.len()
+    while lo + 1 < hi {
+        hi -= 1
+        let tmp = out[lo]
+        out[lo] = out[hi]
+        out[hi] = tmp
+        lo += 1
+    }
+
+    idx.cand_heap = move cands
+    idx.res_heap = move res
+    out
+}
+
+priv fn HnswIndex.search_upper_layer(
+    mut idx: HnswIndex,
+    q_i8: [i8],
+    q_sum_128: i32,
+    q_scale: f32,
+    entry: u64,
+    ef: u64,
+    layer: u64,
+) -> Vec<MaxSlot> {
+    let epoch = idx.next_epoch()
+    let cands = std.mem.take(mut idx.cand_heap)
+    cands.clear()
+    let res = std.mem.take(mut idx.res_heap)
+    res.clear()
+
+    idx.visited[entry] = epoch
+    let es = idx.sim_query_slot(q_i8, q_sum_128, q_scale, entry)
+    cands.push(MaxSlot { sim: es, slot: entry.to_u32() })
+    res.push(MinSlot { sim: es, slot: entry.to_u32() })
+    let worst_res = es
+
+    let slab = idx.vec_slab_u8.view_of()
+    let scales = idx.scales.view_of()
+    let dim = idx.dim
+
+    while cands.pop() is .Some(top) {
+        if res.len() >= ef && top.sim < worst_res { break }
+        let u = top.slot.to_u64()
+        if layer > idx.upper_neighbors[u].len() { continue }
+        let nbs = idx.upper_neighbors[u][layer - 1].view_of()
+        for ni in 0..nbs.len() {
+            let nb32 = nbs[ni]
+            let nb = nb32.to_u64()
+            if idx.visited[nb] == epoch { continue }
+            idx.visited[nb] = epoch
+            let s2 = scales[nb]
+            let sim: f32 = if q_scale == 0.0 || s2 == 0.0 {
+                0.0
+            } else {
+                int8_usdot_shifted_simd(slab, nb * dim, q_i8, q_sum_128, dim).to_f32() * s2
+            }
+            if res.len() < ef {
+                cands.push(MaxSlot { sim, slot: nb32 })
+                res.push(MinSlot { sim, slot: nb32 })
+                if res.peek_view() is .Some(w) { worst_res = w.sim }
+            } else if sim > worst_res {
+                cands.push(MaxSlot { sim, slot: nb32 })
+                let _ = res.replace_top(MinSlot { sim, slot: nb32 })
+                if res.peek_view() is .Some(w) { worst_res = w.sim }
+            }
+        }
+    }
+
+    let out: Vec<MaxSlot> = Vec.with_capacity(res.len())
+    while res.pop() is .Some(r) { out.push(MaxSlot { sim: r.sim, slot: r.slot }) }
+    let lo: u64 = 0
+    let hi = out.len()
+    while lo + 1 < hi {
+        hi -= 1
+        let tmp = out[lo]
+        out[lo] = out[hi]
+        out[hi] = tmp
+        lo += 1
+    }
+
+    idx.cand_heap = move cands
+    idx.res_heap = move res
+    out
+}
+
+/// Hardware AVX-512 VNNI `Int8` HNSW Approximate Nearest Neighbor search!
+pub fn HnswIndex.search(
+    mut idx: HnswIndex,
+    query: [f32],
+    top_k: u64,
+    ef_override: Option<u64>,
+) -> Vec<(agent_wiki.model.NodeId, f32)> {
+    let .Some(ep32) = idx.entry_point else { return [] }
+    if idx.active_count == 0 || query.len() != idx.dim || top_k == 0 { return [] }
+
+    let q_buf = std.mem.take(mut idx.q_i8_buf)
+    q_buf.clear()
+    let (q_scale, q_sum_128) = quantize_f32_into_i8_with_sum(query, mut q_buf)
+    let q_view = q_buf.view_of()
+
+    let curr = ep32.to_u64()
+    let curr_sim = idx.sim_query_slot(q_view, q_sum_128, q_scale, curr)
+    if idx.max_layer > 0 {
+        let l = idx.max_layer
+        while l > 0 {
+            loop () {
+                let improved = false
+                if l <= idx.upper_neighbors[curr].len() {
+                    let nbs = idx.upper_neighbors[curr][l - 1].view_of()
+                    for ni in 0..nbs.len() {
+                        let nb = nbs[ni].to_u64()
+                        let s = idx.sim_query_slot(q_view, q_sum_128, q_scale, nb)
+                        if s > curr_sim {
+                            curr_sim = s
+                            curr = nb
+                            improved = true
+                        }
+                    }
+                }
+                if !improved { break }
+            }
+            l -= 1
+        }
+    }
+
+    let ef_base = ef_override ?? idx.cfg.ef_search
+    let ef = if ef_base < top_k { top_k } else { ef_base }
+    let hits = idx.search_layer0_fast(q_view, q_sum_128, q_scale, curr, ef)
+    idx.q_i8_buf = move q_buf
+
+    let out: Vec<(agent_wiki.model.NodeId, f32)> = Vec.with_capacity(top_k)
+    for h in hits {
+        let sl = h.slot.to_u64()
+        if !idx.deleted[sl] {
+            let final_sim = std.f32.clamp(h.sim * q_scale, -1.0, 1.0)
+            out.push((idx.node_ids[sl], final_sim))
+            if out.len() >= top_k { break }
+        }
+    }
+    out
+}
+
+/// Exact exhaustive AVX-512 VNNI scan for ground-truth Recall@K verification.
+pub fn HnswIndex.search_exact(
+    mut idx: HnswIndex,
+    query: [f32],
+    top_k: u64,
+) -> Vec<(agent_wiki.model.NodeId, f32)> {
+    if idx.active_count == 0 || query.len() != idx.dim || top_k == 0 { return [] }
+    let q_buf = std.mem.take(mut idx.q_i8_buf)
+    q_buf.clear()
+    let (q_scale, q_sum_128) = quantize_f32_into_i8_with_sum(query, mut q_buf)
+    let q_view = q_buf.view_of()
+    let slab = idx.vec_slab_u8.view_of()
+    let scales = idx.scales.view_of()
+    let dim = idx.dim
+    let heap: std.BinaryHeap<MinSlot> = std.BinaryHeap.with_capacity(top_k + 2)
+    let worst: f32 = -2.0
+    for i in 0..idx.node_ids.len() {
+        if idx.deleted[i] { continue }
+        let s2 = scales[i]
+        let sim: f32 = if q_scale == 0.0 || s2 == 0.0 {
+            0.0
+        } else {
+            int8_usdot_shifted_simd(slab, i * dim, q_view, q_sum_128, dim).to_f32() * s2
+        }
+        if heap.len() < top_k {
+            heap.push(MinSlot { sim, slot: i.to_u32() })
+            if heap.peek_view() is .Some(w) { worst = w.sim }
+        } else if sim > worst {
+            let _ = heap.replace_top(MinSlot { sim, slot: i.to_u32() })
+            if heap.peek_view() is .Some(w) { worst = w.sim }
+        }
+    }
+    idx.q_i8_buf = move q_buf
+    let tmp: Vec<MinSlot> = Vec.with_capacity(heap.len())
+    while heap.pop() is .Some(r) { tmp.push(r) }
+    let out: Vec<(agent_wiki.model.NodeId, f32)> = Vec.with_capacity(tmp.len())
+    let k = tmp.len()
+    while k > 0 {
+        k -= 1
+        let sl = tmp[k].slot.to_u64()
+        out.push((idx.node_ids[sl], std.f32.clamp(tmp[k].sim * q_scale, -1.0, 1.0)))
+    }
+    out
+}
+
+/// Fast orthogonal Walsh-Hadamard Transform (`FWHT`) for `RaBitQ-4bit` & `TurboQuant`!
+pub fn wht_orthogonal_rotate(input: [f32], seed: u64) -> Vec<f32> {
+    let n = input.len()
+    let p: u64 = 4
+    while p < n { p = p << 1 }
+    let buf: Vec<f32> = Vec.filled(p, 0.0)
+    let st = seed
+    for i in 0..n {
+        st = splitmix64_hnsw(st + i + 1)
+        let sign: f32 = if (st & 1) == 0 { 1.0 } else { -1.0 }
+        buf[i] = input[i] * sign
+    }
+    let h: u64 = 1
+    while h < p {
+        let step = h << 1
+        let i: u64 = 0
+        while i < p {
+            for j in i..(i + h) {
+                let x = buf[j]
+                let y = buf[j + h]
+                buf[j] = x + y
+                buf[j + h] = x - y
+            }
+            i += step
+        }
+        h = step
+    }
+    let inv_sqrt = 1.0 / std.f32.sqrt(p.to_f32())
+    for i in 0..p { buf[i] = buf[i] * inv_sqrt }
+    buf
+}
+
+/// In-place zero-alloc FWHT into caller's scratch buffer (`buf.len() == padded_dim`)!
+pub fn wht_orthogonal_rotate_into(input: [f32], signs: [f32], padded_dim: u64, mut buf: Vec<f32>) {
+    let n = input.len()
+    buf.clear()
+    for i in 0..n { buf.push(input[i] * signs[i]) }
+    for _ in n..padded_dim { buf.push(0.0) }
+    let h: u64 = 1
+    while h < padded_dim {
+        let step = h << 1
+        let i: u64 = 0
+        while i < padded_dim {
+            for j in i..(i + h) {
+                let x = buf[j]
+                let y = buf[j + h]
+                buf[j] = x + y
+                buf[j + h] = x - y
+            }
+            i += step
+        }
+        h = step
+    }
+    let inv_sqrt = 1.0 / std.f32.sqrt(padded_dim.to_f32())
+    for i in 0..padded_dim { buf[i] = buf[i] * inv_sqrt }
+}
+
+/// Deterministic fast signed random-projection dense embedder (zero external weights).
+pub fn local_dense_embed(text: str, dim: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.filled(dim, 0.0)
+    for_each_token_bytes(text) { bs =>
+        let h = fnv1a_64_bytes(bs)
+        for k in 0..4u64 {
+            let s = splitmix64_hnsw(embed_mix_seed(h, k))
+            let idx = s % dim
+            let sign: f32 = if ((s >> 32) & 1) == 0 { 1.0 } else { -1.0 }
+            v[idx] = v[idx] + sign
+        }
+    }
+    let nsq: f32 = 0.0
+    for i in 0..dim { nsq += v[i] * v[i] }
+    let norm = std.f32.sqrt(nsq)
+    if norm > 1.0e-8 {
+        let inv = 1.0 / norm
+        for i in 0..dim { v[i] = v[i] * inv }
+    }
+    v
+}
+
+test "avx512 vnni int8 hnsw achieves exact recall and safely re-elects entry point on remove" {
+    let hnsw = HnswIndex.new(HnswConfig.default_new())
+    let dim: u64 = 64
+    let vecs: Vec<Vec<f32>> = []
+    for i in 0..200u64 {
+        let v: Vec<f32> = Vec.with_capacity(dim)
+        let st = i * 97 + 13
+        for d in 0..dim {
+            st = splitmix64_hnsw(st + d)
+            let f = ((st >> 40).to_f32() / 16777216.0) - 0.5
+            v.push(f)
+        }
+        hnsw.upsert(agent_wiki.model.NodeId.new(i + 1), v.view_of())
+        vecs.push(move v)
+    }
+    let hits = hnsw.search(vecs[42].view_of(), 5, .Some(64))
+    assert !hits.is_empty() && hits[0].0.raw == 43 && hits[0].1 > 0.98
+
+    if hnsw.entry_point is .Some(ep) {
+        let ep_id = hnsw.node_ids[ep.to_u64()]
+        assert hnsw.remove(ep_id)
+        let hits2 = hnsw.search(vecs[10].view_of(), 5, .Some(64))
+        assert !hits2.is_empty() && hits2[0].0.raw == 11
+    }
+}

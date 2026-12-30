@@ -1,0 +1,54 @@
+namespace agent_wiki.retrieval
+
+/// Cross-project scoping policy (`HardIsolate` default vs `SoftPenalty(mult)`).
+@derive(Copy, Eq, Show)
+pub enum ProjectScopeMode {
+    HardIsolate
+    SoftPenalty(f64)
+}
+
+/// Dynamic runtime weighted retrieval criteria (`mem0`-inspired per-query rescorer).
+pub struct RetrievalCriteria {
+    pub blend_alpha: f64 = 0.35
+    pub recency_weight: f64 = 0.0
+    pub trust_weight: f64 = 0.0
+    pub required_tags: Vec<str> = []
+    pub preferred_kinds: Vec<agent_wiki.model.NodeKind> = []
+}
+
+pub fn RetrievalCriteria.is_empty(c: RetrievalCriteria) -> bool {
+    c.recency_weight <= 0.0
+        && c.trust_weight <= 0.0
+        && c.required_tags.is_empty()
+        && c.preferred_kinds.is_empty()
+}
+
+pub fn RetrievalCriteria.evaluate(c: RetrievalCriteria, node: agent_wiki.model.Node, now: agent_wiki.model.Timestamp) -> f64 {
+    let acc: f64 = 0.0
+    let w_sum: f64 = 0.0
+    if c.recency_weight > 0.0 {
+        let actr = node.cognitive_activation(now)
+        acc += c.recency_weight * actr
+        w_sum += c.recency_weight
+    }
+    if c.trust_weight > 0.0 {
+        let tr = node.source_trust.authority_rank().to_f64() / 4.0
+        acc += c.trust_weight * tr
+        w_sum += c.trust_weight
+    }
+    if !c.required_tags.is_empty() {
+        let hits: u64 = 0
+        for t in c.required_tags {
+            let low = std.text.ascii_lower_str(t.trim())
+            if node.tags.contains(low) { hits += 1 }
+        }
+        acc += hits.to_f64() / c.required_tags.len().to_f64()
+        w_sum += 1.0
+    }
+    if !c.preferred_kinds.is_empty() {
+        let km: f64 = if c.preferred_kinds.contains(node.kind) { 1.0 } else { 0.0 }
+        acc += km
+        w_sum += 1.0
+    }
+    if w_sum <= 1.0e-9 { 0.5 } else { std.f64.clamp(acc / w_sum, 0.0, 1.0) }
+}

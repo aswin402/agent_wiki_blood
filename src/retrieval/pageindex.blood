@@ -1,0 +1,197 @@
+namespace agent_wiki.retrieval
+
+/// A hierarchical section inside a `PageIndex v2` Markdown document tree with exact `[Lstart-Lend]` spans.
+pub struct PageSection {
+    pub id: u64
+    pub parent_id: Option<u64>
+    pub level: u64
+    pub title: str
+    pub start_line: u64
+    pub end_line: u64
+    pub body: str
+    pub child_ids: Vec<u64>
+    pub bloom: VfsBloom2048
+}
+
+/// Hierarchical Document Tree preserving fenced code blocks (never misparses `# comment` inside ``` fences!).
+pub struct PageIndexTree {
+    pub doc_id: str
+    pub sections: Vec<PageSection>
+}
+
+pub struct PageIndexHit {
+    pub doc_id: str
+    pub section_title: str
+    pub start_line: u64
+    pub end_line: u64
+    pub score: f64
+    pub snippet: str
+    pub branches_pruned: u64
+}
+
+/// Parses Markdown into a fenced-code-safe `PageIndexTree` with exact 1-based `[Lstart-Lend]` spans!
+pub fn PageIndexTree.parse(doc_id: str, markdown: str) -> PageIndexTree {
+    let lines = markdown.lines()
+    let sections: Vec<PageSection> = [
+        PageSection {
+            id: 0, parent_id: .None, level: 0, title: doc_id.clone(),
+            start_line: 1, end_line: if lines.is_empty() { 1 } else { lines.len() },
+            body: "", child_ids: [], bloom: VfsBloom2048.new(),
+        },
+    ]
+    let stack: Vec<u64> = [0]
+    let in_fence = false
+    let bodies: Vec<std.text.Builder> = [std.text.Builder.new()]
+
+    for idx in 0..lines.len() {
+        let ln = lines[idx]
+        let t = ln.trim()
+        if t.starts_with("```") {
+            in_fence = !in_fence
+            let cur = stack[stack.len() - 1]
+            bodies[cur].push_str("$ln\n")
+            continue
+        }
+        if !in_fence && t.starts_with("#") {
+            let lvl: u64 = 0
+            while lvl < t.len() && t.byte(lvl) == '#' { lvl += 1 }
+            if lvl >= 1 && lvl <= 6 && lvl < t.len() && t.byte(lvl) == ' ' {
+                let h_view: view str = t[(lvl + 1)..t.len()]
+                let title = std.text.Builder.from_str(h_view).finish().trim()
+                // Close sections at level >= lvl.
+                while stack.len() > 1 && sections[stack[stack.len() - 1]].level >= lvl {
+                    if (try stack.pop()) is .Ok(closed) {
+                        sections[closed].end_line = idx
+                    }
+                }
+                let parent = stack[stack.len() - 1]
+                let new_id = sections.len()
+                sections.push(PageSection {
+                    id: new_id, parent_id: .Some(parent), level: lvl, title,
+                    start_line: idx + 1, end_line: lines.len(),
+                    body: "", child_ids: [], bloom: VfsBloom2048.new(),
+                })
+                bodies.push(std.text.Builder.new())
+                sections[parent].child_ids.push(new_id)
+                stack.push(new_id)
+                continue
+            }
+        }
+        let cur = stack[stack.len() - 1]
+        bodies[cur].push_str("$ln\n")
+    }
+
+    // Finalize bodies and propagate Bloom signatures bottom-up for top-down branch pruning!
+    for i in 0..sections.len() {
+        let b_done = std.mem.replace(mut bodies[i], std.text.Builder.new())
+        sections[i].body = b_done.finish()
+        let bl = VfsBloom2048.new()
+        for_each_token_bytes(sections[i].title) { bs => bl.insert_hash(fnv1a_64_bytes(bs)) }
+        for_each_token_bytes(sections[i].body) { bs => bl.insert_hash(fnv1a_64_bytes(bs)) }
+        sections[i].bloom = move bl
+    }
+    let rev = sections.len()
+    while rev > 1 {
+        rev -= 1
+        if sections[rev].parent_id is .Some(p) {
+            let child_bl = VfsBloom2048 { bits: sections[rev].bloom.bits.clone() }
+            sections[p].bloom.or_with(child_bl)
+        }
+    }
+    PageIndexTree { doc_id: doc_id.clone(), sections }
+}
+
+/// Top-down Bloom-pruned MCTS-style section search returning exact `[Lstart-Lend]` citations!
+pub fn PageIndexTree.search(tree: PageIndexTree, query: str, top_k: u64) -> Vec<PageIndexHit> {
+    if tree.sections.is_empty() || top_k == 0 { return [] }
+    let q_hashes: Vec<u64> = []
+    for_each_token_bytes(query) { bs =>
+        let h = fnv1a_64_bytes(bs)
+        if !q_hashes.contains(h) { q_hashes.push(h) }
+    }
+    if q_hashes.is_empty() { return [] }
+
+    let pruned: u64 = 0
+    let visited: Vec<u64> = []
+    let stack: Vec<u64> = [0]
+    while (try stack.pop()) is .Ok(sid) {
+        visited.push(sid)
+        let sec = tree.sections[sid]
+        for cid in sec.child_ids {
+            let child = tree.sections[cid]
+            let hit = false
+            for h in q_hashes { if child.bloom.might_contain_hash(h) { hit = true; break } }
+            if hit { stack.push(cid) } else { pruned += 1 }
+        }
+    }
+
+    let hits: Vec<PageIndexHit> = []
+    for sid in visited {
+        if sid == 0 && tree.sections.len() > 1 { continue }
+        let sec = tree.sections[sid]
+        let matched_title: u64 = 0
+        let matched_body: u64 = 0
+        let seen_t: Vec<u64> = []
+        let seen_b: Vec<u64> = []
+        for_each_token_bytes(sec.title) { bs =>
+            let h = fnv1a_64_bytes(bs)
+            if q_hashes.contains(h) && !seen_t.contains(h) { seen_t.push(h); matched_title += 1 }
+        }
+        for_each_token_bytes(sec.body) { bs =>
+            let h = fnv1a_64_bytes(bs)
+            if q_hashes.contains(h) && !seen_b.contains(h) { seen_b.push(h); matched_body += 1 }
+        }
+        if matched_title > 0 || matched_body > 0 {
+            let denom = q_hashes.len().to_f64()
+            let sc = (1.6 * matched_title.to_f64() + 1.0 * matched_body.to_f64()) / (2.6 * denom)
+            hits.push(PageIndexHit {
+                doc_id: tree.doc_id.clone(),
+                section_title: sec.title.clone(),
+                start_line: sec.start_line,
+                end_line: sec.end_line,
+                score: sc,
+                snippet: sec.body.clone(),
+                branches_pruned: pruned,
+            })
+        }
+    }
+    hits.sort_by { a, b =>
+        if b.score > a.score { .Greater } else if b.score < a.score { .Less } else { .Equal }
+    }
+    if hits.len() > top_k { hits.truncate(top_k) }
+    hits
+}
+
+/// Multi-document `PageIndexForest` searching across multiple structured documents!
+pub struct PageIndexForest {
+    pub trees: Vec<PageIndexTree>
+}
+
+pub fn PageIndexForest.new() -> PageIndexForest { PageIndexForest { trees: [] } }
+
+pub fn PageIndexForest.add_document(mut forest: PageIndexForest, doc_id: str, markdown: str) {
+    forest.trees.push(PageIndexTree.parse(doc_id, markdown))
+}
+
+pub fn PageIndexForest.search(forest: PageIndexForest, query: str, top_k: u64) -> Vec<PageIndexHit> {
+    let all: Vec<PageIndexHit> = []
+    for t in forest.trees {
+        for h in move t.search(query, top_k) { all.push(move h) }
+    }
+    all.sort_by { a, b =>
+        if b.score > a.score { .Greater } else if b.score < a.score { .Less } else { .Equal }
+    }
+    if all.len() > top_k { all.truncate(top_k) }
+    all
+}
+
+test "pageindex v2 preserves fenced code comments, exact [Lstart-Lend] spans, and prunes branches" {
+    let md = "# Storage\nIntro\n## WAL Compaction\n```bash\n# fake heading inside code fence\nwal_compact --force\n```\n## Auth Tokens\nRotate PKCE secrets.\n## UI Theme\nDark mode palette.\n"
+    let tree = PageIndexTree.parse("arch.md", md)
+    // Must NOT split `# fake heading inside code fence` into a section!
+    assert tree.sections.len() == 5
+    let hits = tree.search("wal_compact force", 2)
+    assert !hits.is_empty() && hits[0].section_title == "WAL Compaction"
+    assert hits[0].start_line == 3 && hits[0].branches_pruned >= 2
+    assert hits[0].snippet.contains("# fake heading inside code fence")
+}

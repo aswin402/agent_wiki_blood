@@ -1,0 +1,75 @@
+namespace agent_wiki.model
+
+/// Strongly typed 1-based node identifier (`NodeId(k)` maps to dense store slot `k - 1`).
+@derive(Copy, Eq, Ord, Hash, Show, Default)
+pub struct NodeId {
+    pub raw: u64 = 0
+}
+
+pub fn NodeId.new(raw: u64) -> NodeId {
+    NodeId { raw }
+}
+
+pub fn NodeId.slot(id: NodeId) -> u64 {
+    if id.raw > 0 { id.raw - 1 } else { 0 }
+}
+
+pub fn NodeId.label(id: NodeId) -> str {
+    "n${id.raw}"
+}
+
+/// Strongly typed 1-based hyperedge identifier (`EdgeId(k)` maps to dense store slot `k - 1`).
+@derive(Copy, Eq, Ord, Hash, Show, Default)
+pub struct EdgeId {
+    pub raw: u64 = 0
+}
+
+pub fn EdgeId.new(raw: u64) -> EdgeId {
+    EdgeId { raw }
+}
+
+pub fn EdgeId.slot(id: EdgeId) -> u64 {
+    if id.raw > 0 { id.raw - 1 } else { 0 }
+}
+
+pub fn EdgeId.label(id: EdgeId) -> str {
+    "e${id.raw}"
+}
+
+/// Strongly typed 1-based episode identifier.
+@derive(Copy, Eq, Ord, Hash, Show, Default)
+pub struct EpisodeId {
+    pub raw: u64 = 0
+}
+
+pub fn EpisodeId.new(raw: u64) -> EpisodeId {
+    EpisodeId { raw }
+}
+
+pub fn EpisodeId.label(id: EpisodeId) -> str {
+    "ep${id.raw}"
+}
+
+/// Monotonic timestamp (epoch seconds or logical clock ticks).
+@derive(Copy, Eq, Ord, Hash, Show, Default)
+pub struct Timestamp {
+    pub raw: u64 = 0
+}
+
+pub fn Timestamp.new(raw: u64) -> Timestamp {
+    Timestamp { raw }
+}
+
+pub fn Timestamp.elapsed_since(t: Timestamp, earlier: Timestamp) -> u64 {
+    if t.raw >= earlier.raw { t.raw - earlier.raw } else { 0 }
+}
+
+test "id slots and elapsed_since" {
+    let n = NodeId.new(5)
+    assert n.slot() == 4
+    assert n.label() == "n5"
+    let t1 = Timestamp.new(100)
+    let t2 = Timestamp.new(250)
+    assert t2.elapsed_since(t1) == 150
+    assert t1.elapsed_since(t2) == 0
+}

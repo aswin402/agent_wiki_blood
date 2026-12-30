@@ -1,0 +1,251 @@
+namespace agent_wiki.model
+
+/// Semantic relation kind of an n-ary hyperedge (26 first-class variants).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum EdgeKind {
+    Evidence
+    FactRelation
+    Supersedes
+    Contradicts
+    Supports
+    WorkflowStep
+    SkillAppliesTo
+    SkillRequires
+    SkillFailsUnder
+    EpisodeTrace
+    WikiLink
+    Community
+    CodeImports
+    CodeDefines
+    CodeCalls
+    CodeExtends
+    SchemaReferences
+    Demonstrates
+    DocDriftsFrom
+    ContainsPassage
+    NextPassage
+    MentionsEntity
+    CoAccessed
+    BelongsToSet
+    MemoryExtends
+    Derives
+}
+
+pub fn EdgeKind.default_ppr_weight(kind: EdgeKind) -> f64 {
+    match kind {
+        .FactRelation => 1.25
+        .SkillAppliesTo => 1.35
+        .SkillRequires | .CodeCalls | .MentionsEntity => 1.20
+        .WorkflowStep => 1.30
+        .WikiLink | .SchemaReferences => 1.10
+        .CodeImports | .CodeExtends | .Demonstrates => 1.15
+        .CodeDefines => 1.05
+        .Supports | .ContainsPassage | .CoAccessed => 1.00
+        .Evidence => 0.85
+        .NextPassage => 0.80
+        .EpisodeTrace => 0.95
+        .Supersedes => 1.50
+        .Community => 0.55
+        .SkillFailsUnder => 0.70
+        .DocDriftsFrom => 0.65
+        .BelongsToSet => 0.72
+        .MemoryExtends => 1.28
+        .Derives => 1.12
+        .Contradicts => 0.35
+    }
+}
+
+pub fn EdgeKind.as_str(kind: EdgeKind) -> str {
+    match kind {
+        .Evidence => "evidence"
+        .FactRelation => "fact_relation"
+        .Supersedes => "supersedes"
+        .Contradicts => "contradicts"
+        .Supports => "supports"
+        .WorkflowStep => "workflow_step"
+        .SkillAppliesTo => "skill_applies_to"
+        .SkillRequires => "skill_requires"
+        .SkillFailsUnder => "skill_fails_under"
+        .EpisodeTrace => "episode_trace"
+        .WikiLink => "wiki_link"
+        .Community => "community"
+        .CodeImports => "code_imports"
+        .CodeDefines => "code_defines"
+        .CodeCalls => "code_calls"
+        .CodeExtends => "code_extends"
+        .SchemaReferences => "schema_references"
+        .Demonstrates => "demonstrates"
+        .DocDriftsFrom => "doc_drifts_from"
+        .ContainsPassage => "contains_passage"
+        .NextPassage => "next_passage"
+        .MentionsEntity => "mentions_entity"
+        .CoAccessed => "co_accessed"
+        .BelongsToSet => "belongs_to_set"
+        .MemoryExtends => "memory_extends"
+        .Derives => "derives"
+    }
+}
+
+pub fn EdgeKind.tag_u8(kind: EdgeKind) -> u8 {
+    match kind {
+        .Evidence => 0
+        .FactRelation => 1
+        .Supersedes => 2
+        .Contradicts => 3
+        .Supports => 4
+        .WorkflowStep => 5
+        .SkillAppliesTo => 6
+        .SkillRequires => 7
+        .SkillFailsUnder => 8
+        .EpisodeTrace => 9
+        .WikiLink => 10
+        .Community => 11
+        .CodeImports => 12
+        .CodeDefines => 13
+        .CodeCalls => 14
+        .CodeExtends => 15
+        .SchemaReferences => 16
+        .Demonstrates => 17
+        .DocDriftsFrom => 18
+        .ContainsPassage => 19
+        .NextPassage => 20
+        .MentionsEntity => 21
+        .CoAccessed => 22
+        .BelongsToSet => 23
+        .MemoryExtends => 24
+        .Derives => 25
+    }
+}
+
+pub fn EdgeKind.from_tag_u8(tag: u8) -> Option<EdgeKind> {
+    match tag {
+        0 => .Some(.Evidence)
+        1 => .Some(.FactRelation)
+        2 => .Some(.Supersedes)
+        3 => .Some(.Contradicts)
+        4 => .Some(.Supports)
+        5 => .Some(.WorkflowStep)
+        6 => .Some(.SkillAppliesTo)
+        7 => .Some(.SkillRequires)
+        8 => .Some(.SkillFailsUnder)
+        9 => .Some(.EpisodeTrace)
+        10 => .Some(.WikiLink)
+        11 => .Some(.Community)
+        12 => .Some(.CodeImports)
+        13 => .Some(.CodeDefines)
+        14 => .Some(.CodeCalls)
+        15 => .Some(.CodeExtends)
+        16 => .Some(.SchemaReferences)
+        17 => .Some(.Demonstrates)
+        18 => .Some(.DocDriftsFrom)
+        19 => .Some(.ContainsPassage)
+        20 => .Some(.NextPassage)
+        21 => .Some(.MentionsEntity)
+        22 => .Some(.CoAccessed)
+        23 => .Some(.BelongsToSet)
+        24 => .Some(.MemoryExtends)
+        25 => .Some(.Derives)
+        _ => .None
+    }
+}
+
+/// Role played by a node inside an n-ary hyperedge.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ParticipantRole {
+    Subject
+    Object
+    Context
+    Source
+    Older
+    Newer
+    Procedure
+    Precondition
+    Output
+    Member
+}
+
+pub fn ParticipantRole.as_str(role: ParticipantRole) -> str {
+    match role {
+        .Subject => "subject"
+        .Object => "object"
+        .Context => "context"
+        .Source => "source"
+        .Older => "older"
+        .Newer => "newer"
+        .Procedure => "procedure"
+        .Precondition => "precondition"
+        .Output => "output"
+        .Member => "member"
+    }
+}
+
+/// A single node participating in a hyperedge with a semantic role and incidence weight.
+@derive(Copy, Eq, Show)
+pub struct Participant {
+    pub node: NodeId
+    pub role: ParticipantRole
+    pub weight: f64 = 1.0
+}
+
+pub fn Participant.new(node: NodeId, role: ParticipantRole) -> Participant {
+    Participant { node, role, weight: 1.0 }
+}
+
+pub fn Participant.weighted(node: NodeId, role: ParticipantRole, weight: f64) -> Participant {
+    Participant { node, role, weight: std.f64.max(weight, 0.01) }
+}
+
+/// Typed bi-temporal n-ary hyperedge connecting `k >= 2` nodes.
+@derive(Eq, Show)
+pub struct Hyperedge {
+    pub id: EdgeId
+    pub kind: EdgeKind
+    pub label: str
+    pub participants: Vec<Participant>
+    pub base_weight: f64 = 1.0
+    pub hebbian_weight: f64 = 1.0
+    pub feedback_weight: f64 = 1.0
+    pub temporal: BiTemporal
+    pub opinion: Opinion
+}
+
+pub fn Hyperedge.effective_weight(e: Hyperedge) -> f64 {
+    e.effective_weight_with_feedback(1.0)
+}
+
+pub fn Hyperedge.effective_weight_with_feedback(e: Hyperedge, feedback_influence: f64) -> f64 {
+    let belief_factor = 0.25 + 0.75 * e.opinion.projected_probability()
+    let fb_inf = std.f64.clamp(feedback_influence, 0.0, 2.0)
+    let fb_mult = std.f64.pow(std.f64.clamp(e.feedback_weight, 0.25, 2.5), fb_inf)
+    e.kind.default_ppr_weight()
+        * std.f64.max(e.base_weight, 0.05)
+        * std.f64.clamp(e.hebbian_weight, 0.15, 4.0)
+        * fb_mult
+        * belief_factor
+}
+
+pub fn Hyperedge.connects(e: Hyperedge, id: NodeId) -> bool {
+    for p in e.participants {
+        if p.node == id { return true }
+    }
+    false
+}
+
+test "hyperedge effective weight roundtrip" {
+    let e = Hyperedge {
+        id: EdgeId.new(1),
+        kind: .Supersedes,
+        label: "supersedes:db",
+        participants: [
+            Participant.new(NodeId.new(1), .Older),
+            Participant.new(NodeId.new(2), .Newer),
+        ],
+        base_weight: 1.0,
+        hebbian_weight: 1.0,
+        feedback_weight: 1.5,
+        temporal: BiTemporal.at(Timestamp.new(10)),
+        opinion: Opinion.from_source(.HumanSpec, 0.9),
+    }
+    assert e.effective_weight() > e.effective_weight_with_feedback(0.0)
+    assert EdgeKind.from_tag_u8(e.kind.tag_u8()) == .Some(.Supersedes)
+}

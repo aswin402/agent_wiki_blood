@@ -1,0 +1,839 @@
+namespace agent_wiki.retrieval
+
+/// Configuration for Multi-Resolution Novelty-Discounted Submodular Knapsack Context Packing.
+@derive(Copy, Eq, Show)
+pub struct PackerConfig {
+    pub token_budget: u64
+    pub w_relevance: f64
+    pub w_coverage: f64
+    pub w_diversity: f64
+    pub w_dependency: f64
+    pub redundancy_guard: f64
+    pub include_l0_pointers: bool
+    pub cache_aligned: bool
+    pub long_context_reorder: bool
+}
+
+pub fn PackerConfig.with_budget(token_budget: u64) -> PackerConfig {
+    PackerConfig {
+        token_budget,
+        w_relevance: 0.90,
+        w_coverage: 1.35,
+        w_diversity: 0.72,
+        w_dependency: 0.50,
+        redundancy_guard: 0.48,
+        include_l0_pointers: true,
+        cache_aligned: false,
+        long_context_reorder: false,
+    }
+}
+
+pub fn PackerConfig.with_budget_cache_aligned(token_budget: u64) -> PackerConfig {
+    PackerConfig { cache_aligned: true, ..PackerConfig.with_budget(token_budget) }
+}
+
+pub fn PackerConfig.with_budget_long_context(token_budget: u64) -> PackerConfig {
+    PackerConfig { long_context_reorder: true, ..PackerConfig.with_budget(token_budget) }
+}
+
+/// `LlamaIndex` `LongContextReorder`: outer-edge placement `[0, 2, 4, ..., 5, 3, 1]`.
+pub fn apply_long_context_reorder(mut items: Vec<PackedEntry>) {
+    if items.len() <= 2 { return }
+    let orig = std.mem.take(mut items)
+    let n = orig.len()
+    let front: Vec<PackedEntry> = Vec.with_capacity((n + 1) / 2)
+    let rev_front: Vec<PackedEntry> = Vec.with_capacity((n + 1) / 2)
+    let rev_back: Vec<PackedEntry> = Vec.with_capacity(n / 2)
+    let pos = n
+    while pos > 0 {
+        pos -= 1
+        let item = orig.pop() catch { NotFound => break }
+        if (pos & 1) == 0 {
+            rev_front.push(move item)
+        } else {
+            rev_back.push(move item)
+        }
+    }
+    while !rev_front.is_empty() {
+        let item = rev_front.pop() catch { NotFound => break }
+        front.push(move item)
+    }
+    // rev_back ALREADY has odd indices in descending order [..., 5, 3, 1]!
+    let rev_back_rev: Vec<PackedEntry> = Vec.with_capacity(rev_back.len())
+    while !rev_back.is_empty() {
+        let item = rev_back.pop() catch { NotFound => break }
+        rev_back_rev.push(move item)
+    }
+    while !rev_back_rev.is_empty() {
+        let item = rev_back_rev.pop() catch { NotFound => break }
+        front.push(move item)
+    }
+    items = move front
+}
+
+pub struct PackedEntry {
+    pub node_id: agent_wiki.model.NodeId
+    pub kind: agent_wiki.model.NodeKind
+    pub tier: agent_wiki.model.ResolutionTier
+    pub tokens: u64
+    pub score: f64
+    pub text: str
+    pub pitfall_warnings: Vec<str>
+}
+
+pub struct ContextPacket {
+    pub entries: Vec<PackedEntry>
+    pub total_tokens: u64
+    pub token_budget: u64
+    pub objective_value: f64
+    pub conflict_alerts: Vec<agent_wiki.graph.ConflictAlert>
+    pub stable_prefix_hash: u64
+    pub stable_prefix_tokens: u64
+    pub tokens_saved_by_dedup: u64
+    pub rendered: str
+}
+
+/// Cross-turn session working-memory tracker (`OpenViking` `dedup_turns`).
+pub struct SessionContextWindow {
+    pub session_id: str
+    pub current_turn: u64
+    pub dedup_turns: u64
+    pub seen_at_turn: Map<agent_wiki.model.NodeId, (u64, agent_wiki.model.ResolutionTier)>
+}
+
+pub fn SessionContextWindow.new(session_id: str) -> SessionContextWindow {
+    SessionContextWindow {
+        session_id: session_id.clone(),
+        current_turn: 0,
+        dedup_turns: 4,
+        seen_at_turn: Map.new(),
+    }
+}
+
+@derive(Copy, Eq)
+enum TierState {
+    None
+    L0
+    L1
+    L2
+}
+
+priv fn TierState.fidelity(t: TierState) -> f64 {
+    match t {
+        .None => 0.0
+        .L0 => agent_wiki.model.ResolutionTier.L0.fidelity()
+        .L1 => agent_wiki.model.ResolutionTier.L1.fidelity()
+        .L2 => agent_wiki.model.ResolutionTier.L2.fidelity()
+    }
+}
+
+priv fn TierState.as_tier(t: TierState) -> Option<agent_wiki.model.ResolutionTier> {
+    match t {
+        .None => .None
+        .L0 => .Some(.L0)
+        .L1 => .Some(.L1)
+        .L2 => .Some(.L2)
+    }
+}
+
+struct CandidateMeta {
+    node_id: agent_wiki.model.NodeId
+    kind: agent_wiki.model.NodeKind
+    score: f64
+    cost_l0: u64
+    cost_l1: u64
+    cost_l2: u64
+    prereq_indices: Vec<u64>
+    pitfall_warnings: Vec<str>
+}
+
+priv fn CandidateMeta.cost(c: CandidateMeta, state: TierState) -> u64 {
+    match state {
+        .None => 0
+        .L0 => c.cost_l0
+        .L1 => c.cost_l1
+        .L2 => c.cost_l2
+    }
+}
+
+@derive(Copy)
+struct CelfItem {
+    idx: u64
+    target: TierState
+    density: f64
+    eval_round: u64
+}
+
+impl Eq for CelfItem {
+    fn eq(a: CelfItem, b: CelfItem) -> bool {
+        a.density.to_bits() == b.density.to_bits() && a.idx == b.idx && a.target == b.target
+    }
+}
+
+impl Ord for CelfItem {
+    fn cmp(a: CelfItem, b: CelfItem) -> Ordering {
+        if a.density < b.density {
+            .Less
+        } else if a.density > b.density {
+            .Greater
+        } else if a.idx < b.idx {
+            .Greater
+        } else if a.idx > b.idx {
+            .Less
+        } else {
+            .Equal
+        }
+    }
+    fn unordered(v: CelfItem) -> bool {
+        v.density != v.density
+    }
+}
+
+/// Packs retrieved candidates into an optimal multi-resolution `ContextPacket` under `cfg.token_budget`.
+///
+/// Architectural upgrades over `agent_wiki_rs`:
+/// - Single flat `m * m` similarity matrix (eliminates `m` heap allocations).
+/// - In-place save/restore in `marginal_gain` (ZERO `states.to_vec()` heap copies per CELF eval!).
+/// - Incremental `O(m)` Facility Location coverage delta instead of `O(m^2)` full re-scan!
+pub fn pack_context(
+    store: agent_wiki.graph.HypergraphStore,
+    lexical: LexicalIndex,
+    retrieval: RetrievalResult,
+    cfg: PackerConfig,
+) -> ContextPacket {
+    pack_context_for_agent(store, lexical, retrieval, cfg, .None)
+}
+
+pub fn pack_context_for_agent(
+    store: agent_wiki.graph.HypergraphStore,
+    lexical: LexicalIndex,
+    retrieval: RetrievalResult,
+    cfg: PackerConfig,
+    agent_id: Option<str>,
+) -> ContextPacket {
+    let (pinned_section, pinned_tokens) =
+        agent_wiki.model.render_pinned_blocks_budgeted(store.core_blocks, agent_id, cfg.token_budget)
+    let entry_budget = if cfg.token_budget > pinned_tokens { cfg.token_budget - pinned_tokens } else { 0 }
+
+    if retrieval.ranked.is_empty() || cfg.token_budget == 0 {
+        let rendered = if pinned_section.is_empty() {
+            ""
+        } else {
+            render_packet([], retrieval.conflict_alerts, pinned_section, pinned_tokens, cfg.token_budget)
+        }
+        let h = if rendered.is_empty() { 0 } else { fnv1a_64_str(rendered) }
+        return ContextPacket {
+            entries: [],
+            total_tokens: pinned_tokens,
+            token_budget: cfg.token_budget,
+            objective_value: 0.0,
+            conflict_alerts: retrieval.conflict_alerts.clone(),
+            stable_prefix_hash: h,
+            stable_prefix_tokens: pinned_tokens,
+            tokens_saved_by_dedup: 0,
+            rendered,
+        }
+    }
+
+    let eff_cfg = PackerConfig { token_budget: entry_budget, ..cfg }
+    let pool_n = if retrieval.ranked.len() > 28 { 28 } else { retrieval.ranked.len() }
+
+    let id_to_pool: Map<u64, u64> = Map.with_capacity(pool_n)
+    for i in 0..pool_n { id_to_pool.insert(retrieval.ranked[i].node_id.raw, i) }
+
+    let candidates: Vec<CandidateMeta> = Vec.with_capacity(pool_n)
+    for i in 0..pool_n {
+        let s = retrieval.ranked[i]
+        let .Some(node) = store.node_view(s.node_id) else { continue }
+        let prereqs: Vec<u64> = []
+        for pid in store.prerequisites_of(s.node_id) {
+            if id_to_pool.lookup(pid.raw) is .Some(pi) { prereqs.push(pi) }
+        }
+        candidates.push(CandidateMeta {
+            node_id: s.node_id,
+            kind: s.kind,
+            score: s.score,
+            cost_l0: node.content.token_cost(.L0),
+            cost_l1: node.content.token_cost(.L1),
+            cost_l2: node.content.token_cost(.L2),
+            prereq_indices: prereqs,
+            pitfall_warnings: s.pitfall_warnings.clone(),
+        })
+    }
+
+    let m = candidates.len()
+    if m == 0 {
+        return ContextPacket {
+            entries: [],
+            total_tokens: 0,
+            token_budget: cfg.token_budget,
+            objective_value: 0.0,
+            conflict_alerts: retrieval.conflict_alerts.clone(),
+            stable_prefix_hash: 0,
+            stable_prefix_tokens: 0,
+            tokens_saved_by_dedup: 0,
+            rendered: "",
+        }
+    }
+
+    // Single flat `m * m` symmetric similarity matrix!
+    let sim: Vec<f64> = Vec.filled(m * m, 0.0)
+    let tri_starts: Vec<u64> = Vec.filled(m, 0)
+    let tri_lens: Vec<u64> = Vec.filled(m, 0)
+    for i in 0..m {
+        if lexical.node_trigram_range(candidates[i].node_id) is .Some((st, ln)) {
+            tri_starts[i] = st
+            tri_lens[i] = ln
+        }
+    }
+    for i in 0..m {
+        sim[i * m + i] = 1.0
+        for j in (i + 1)..m {
+            let s_ij = trigram_arena_cosine(lexical.trigram_arena, tri_starts[i], tri_lens[i], tri_starts[j], tri_lens[j])
+            if store.node_view(candidates[i].node_id) is .Some(na) && store.node_view(candidates[j].node_id) is .Some(nb) {
+                if na.claim_key is .Some(ca) && nb.claim_key is .Some(cb) {
+                    if ca.slot_id() == cb.slot_id() && s_ij < 0.90 { s_ij = 0.90 }
+                }
+                if na.content.digest == nb.content.digest && na.kind == nb.kind && s_ij < 0.92 {
+                    s_ij = 0.92
+                }
+            }
+            sim[i * m + j] = s_ij
+            sim[j * m + i] = s_ij
+        }
+    }
+
+    let (greedy_states, greedy_obj) = run_celf_knapsack(candidates, sim, m, eff_cfg)
+
+    // Khuller/Leskovec single-item guarantee check (zero-alloc reusable `single_st`!).
+    let best_single_states: Vec<TierState> = Vec.filled(m, .None)
+    let best_single_obj: f64 = 0.0
+    let trial_st: Vec<TierState> = Vec.filled(m, .None)
+    let tiers_desc: [TierState; 3] = [.L2, .L1, .L0]
+    for i in 0..m {
+        for tier in tiers_desc {
+            if candidates[i].cost(tier) <= eff_cfg.token_budget {
+                trial_st[i] = tier
+                let obj = evaluate_objective(candidates, sim, m, trial_st, eff_cfg)
+                trial_st[i] = .None
+                if obj > best_single_obj {
+                    best_single_obj = obj
+                    for k in 0..m { best_single_states[k] = .None }
+                    best_single_states[i] = tier
+                }
+                break
+            }
+        }
+    }
+
+    let chosen_states = if greedy_obj >= best_single_obj { greedy_states } else { best_single_states }
+    let final_obj = if greedy_obj >= best_single_obj { greedy_obj } else { best_single_obj }
+
+    // Spare-budget redundancy-guarded L0 navigation pointers.
+    let used_tokens: u64 = 0
+    for i in 0..m { used_tokens += candidates[i].cost(chosen_states[i]) }
+    if eff_cfg.include_l0_pointers {
+        for i in 0..m {
+            if chosen_states[i] == .None && used_tokens + candidates[i].cost_l0 <= eff_cfg.token_budget {
+                let max_sim: f64 = 0.0
+                for k in 0..m {
+                    if chosen_states[k] != .None {
+                        let s = sim[i * m + k]
+                        if s > max_sim { max_sim = s }
+                    }
+                }
+                if max_sim < eff_cfg.redundancy_guard {
+                    chosen_states[i] = .L0
+                    used_tokens += candidates[i].cost_l0
+                }
+            }
+        }
+        final_obj = evaluate_objective(candidates, sim, m, chosen_states, eff_cfg)
+    }
+
+    let entries: Vec<PackedEntry> = []
+    for i in 0..m {
+        let .Some(tier) = chosen_states[i].as_tier() else { continue }
+        let meta = candidates[i]
+        let .Some(node) = store.node_view(meta.node_id) else { continue }
+        entries.push(PackedEntry {
+            node_id: node.id,
+            kind: node.kind,
+            tier,
+            tokens: node.content.token_cost(tier),
+            score: meta.score,
+            text: std.text.Builder.from_str(node.content.text_view(tier)).finish(),
+            pitfall_warnings: meta.pitfall_warnings.clone(),
+        })
+    }
+
+    if cfg.long_context_reorder && !cfg.cache_aligned {
+        entries.sort_by { a, b =>
+            if b.score > a.score { .Greater }
+            else if b.score < a.score { .Less }
+            else if a.node_id.raw < b.node_id.raw { .Less }
+            else if a.node_id.raw > b.node_id.raw { .Greater }
+            else { .Equal }
+        }
+        apply_long_context_reorder(mut entries)
+    } else {
+        entries.sort_by { a, b =>
+            let oa = a.kind.packing_order()
+            let ob = b.kind.packing_order()
+            if oa < ob { .Less }
+            else if oa > ob { .Greater }
+            else {
+                let ta = a.tier
+                let tb = b.tier
+                if tb > ta { .Greater }
+                else if tb < ta { .Less }
+                else if a.node_id.raw < b.node_id.raw { .Less }
+                else if a.node_id.raw > b.node_id.raw { .Greater }
+                else { .Equal }
+            }
+        }
+    }
+
+    let total_tokens = pinned_tokens
+    for e in entries { total_tokens += e.tokens }
+    let (rendered, stable_prefix_hash, stable_prefix_tokens) = if cfg.cache_aligned {
+        render_cache_aligned_packet(entries, retrieval.conflict_alerts, pinned_section, pinned_tokens, total_tokens, cfg.token_budget)
+    } else {
+        let text = render_packet(entries, retrieval.conflict_alerts, pinned_section, total_tokens, cfg.token_budget)
+        let h = fnv1a_64_str(text)
+        (text, h, pinned_tokens)
+    }
+
+    ContextPacket {
+        entries,
+        total_tokens,
+        token_budget: cfg.token_budget,
+        objective_value: final_obj,
+        conflict_alerts: retrieval.conflict_alerts.clone(),
+        stable_prefix_hash,
+        stable_prefix_tokens,
+        tokens_saved_by_dedup: 0,
+        rendered,
+    }
+}
+
+/// Cross-turn deduplicating context packer (`OpenViking` `dedup_turns`).
+pub fn pack_context_dedup(
+    store: agent_wiki.graph.HypergraphStore,
+    lexical: LexicalIndex,
+    retrieval: RetrievalResult,
+    cfg: PackerConfig,
+    agent_id: Option<str>,
+    mut window: SessionContextWindow,
+) -> ContextPacket {
+    window.current_turn += 1
+    let packet = pack_context_for_agent(store, lexical, retrieval, cfg, agent_id)
+    if window.dedup_turns == 0 || packet.entries.is_empty() {
+        for e in packet.entries { window.seen_at_turn.insert(e.node_id, (window.current_turn, e.tier)) }
+        return packet
+    }
+    let tokens_saved: u64 = 0
+    for i in 0..packet.entries.len() {
+        let nid = packet.entries[i].node_id
+        let etier = packet.entries[i].tier
+        let collapsed = false
+        if window.seen_at_turn.lookup(nid) is .Some((prev_turn, prev_tier)) {
+            if window.current_turn - prev_turn <= window.dedup_turns
+                && prev_tier >= etier
+                && etier != .L0
+            {
+                let short_ref = if store.node_view(nid) is .Some(n) {
+                    let clean = n.title.trim()
+                    if clean.is_empty() { n.content.handle.trim() } else { clean }
+                } else {
+                    nid.label()
+                }
+                let cut = if short_ref.len() > 68 { short_ref.floor_char_boundary(68) } else { short_ref.len() }
+                let pref: view str = short_ref[0..cut]
+                let ctext = "[in-context @ turn $prev_turn] $pref"
+                let ctok = agent_wiki.model.estimate_tokens(ctext)
+                let final_tok = if ctok < packet.entries[i].tokens { ctok } else { packet.entries[i].tokens }
+                let saved = packet.entries[i].tokens - final_tok
+                if saved > 0 {
+                    tokens_saved += saved
+                    packet.entries[i].tier = .L0
+                    packet.entries[i].tokens = final_tok
+                    packet.entries[i].text = move ctext
+                    packet.entries[i].pitfall_warnings.clear()
+                    collapsed = true
+                }
+            }
+        }
+        if !collapsed {
+            window.seen_at_turn.insert(nid, (window.current_turn, etier))
+        }
+    }
+    if tokens_saved == 0 { return packet }
+    let (pinned_section, pinned_tokens) =
+        agent_wiki.model.render_pinned_blocks_budgeted(store.core_blocks, agent_id, cfg.token_budget)
+    let total_tokens = pinned_tokens
+    for e in packet.entries { total_tokens += e.tokens }
+    let rendered = render_packet(packet.entries, packet.conflict_alerts, pinned_section, total_tokens, cfg.token_budget)
+    packet.total_tokens = total_tokens
+    packet.tokens_saved_by_dedup = tokens_saved
+    packet.stable_prefix_hash = fnv1a_64_str(rendered)
+    packet.rendered = move rendered
+    packet
+}
+
+/// Zero-alloc CELF Lazy-Greedy Knapsack with incremental `O(m)` Facility Location coverage!
+priv fn run_celf_knapsack(
+    candidates: Vec<CandidateMeta>,
+    sim: Vec<f64>,
+    m: u64,
+    cfg: PackerConfig,
+) -> (Vec<TierState>, f64) {
+    let states: Vec<TierState> = Vec.filled(m, .None)
+    let best_rep: Vec<f64> = Vec.filled(m, 0.0)
+    let cur_cov_total: f64 = 0.0
+    let used_budget: u64 = 0
+    let current_obj: f64 = 0.0
+    let round: u64 = 0
+
+    let heap: std.BinaryHeap<CelfItem> = std.BinaryHeap.with_capacity(m * 3)
+    let targets: [TierState; 3] = [.L0, .L1, .L2]
+    for i in 0..m {
+        for target in targets {
+            let cost = candidates[i].cost(target)
+            if cost <= cfg.token_budget && cost > 0 {
+                let gain = marginal_gain_fast(candidates, sim, m, mut states, best_rep, cur_cov_total, current_obj, i, target, cfg)
+                if gain > 0.0 {
+                    heap.push(CelfItem { idx: i, target, density: gain / cost.to_f64(), eval_round: 0 })
+                }
+            }
+        }
+    }
+
+    while heap.pop() is .Some(top_in) {
+        let top = top_in
+        if states[top.idx].fidelity() >= top.target.fidelity() { continue }
+        let cur_c = candidates[top.idx].cost(states[top.idx])
+        let tgt_c = candidates[top.idx].cost(top.target)
+        let delta_cost = if tgt_c > cur_c { tgt_c - cur_c } else { 0 }
+        if delta_cost == 0 || used_budget + delta_cost > cfg.token_budget { continue }
+
+        if states[top.idx] == .None {
+            let dup_overlap: f64 = 0.0
+            let row = top.idx * m
+            for k in 0..m {
+                if k != top.idx && states[k] != .None {
+                    let s = sim[row + k]
+                    if s > dup_overlap { dup_overlap = s }
+                }
+            }
+            if dup_overlap >= 0.78 { continue }
+        }
+
+        if top.eval_round < round {
+            let gain = marginal_gain_fast(candidates, sim, m, mut states, best_rep, cur_cov_total, current_obj, top.idx, top.target, cfg)
+            if gain <= 1.0e-12 { continue }
+            top.density = gain / delta_cost.to_f64()
+            top.eval_round = round
+            if heap.peek_view() is .Some(nxt) {
+                if top.density < nxt.density {
+                    heap.push(top)
+                    continue
+                }
+            }
+        }
+
+        let exact_gain = marginal_gain_fast(candidates, sim, m, mut states, best_rep, cur_cov_total, current_obj, top.idx, top.target, cfg)
+        if exact_gain <= 1.0e-12 { continue }
+
+        // Commit state AND update incremental `best_rep` in O(m)!
+        states[top.idx] = top.target
+        let phi = top.target.fidelity()
+        let row = top.idx * m
+        let new_cov: f64 = 0.0
+        for j in 0..m {
+            let rep = sim[row + j] * phi
+            if rep > best_rep[j] { best_rep[j] = rep }
+            new_cov += candidates[j].score * best_rep[j]
+        }
+        cur_cov_total = new_cov
+        used_budget += delta_cost
+        current_obj += exact_gain
+        round += 1
+    }
+
+    (states, current_obj)
+}
+
+/// Zero-allocation in-place save/restore + O(m) incremental coverage marginal gain!
+priv fn marginal_gain_fast(
+    candidates: Vec<CandidateMeta>,
+    sim: Vec<f64>,
+    m: u64,
+    mut states: Vec<TierState>,
+    best_rep: Vec<f64>,
+    cur_cov_total: f64,
+    current_obj: f64,
+    idx: u64,
+    target: TierState,
+    cfg: PackerConfig,
+) -> f64 {
+    let prev = states[idx]
+    states[idx] = target
+
+    // 1. Relevance + kind mass (only active items).
+    let rel: f64 = 0.0
+    let km0: f64 = 0.0
+    let km1: f64 = 0.0
+    let km2: f64 = 0.0
+    let km3: f64 = 0.0
+    let km4: f64 = 0.0
+    let km5: f64 = 0.0
+    let km6: f64 = 0.0
+
+    for i in 0..m {
+        let phi = states[i].fidelity()
+        if phi > 0.0 {
+            let max_prior: f64 = 0.0
+            let row = i * m
+            for k in 0..i {
+                if states[k] != .None {
+                    let s = sim[row + k]
+                    if s > max_prior { max_prior = s }
+                }
+            }
+            let novelty = std.f64.max(1.0 - max_prior * max_prior, 0.02)
+            let contrib = candidates[i].score * phi * novelty
+            rel += contrib
+            match candidates[i].kind.packing_order() {
+                0 => km0 += contrib
+                1 => km1 += contrib
+                2 => km2 += contrib
+                3 => km3 += contrib
+                4 => km4 += contrib
+                5 => km5 += contrib
+                _ => km6 += contrib
+            }
+        }
+    }
+
+    // 2. O(m) incremental Facility Location coverage (since target.fidelity() >= prev.fidelity())!
+    let phi_t = target.fidelity()
+    let row_t = idx * m
+    let cov = cur_cov_total
+    for j in 0..m {
+        let rep = sim[row_t + j] * phi_t
+        if rep > best_rep[j] {
+            cov += candidates[j].score * (rep - best_rep[j])
+        }
+    }
+
+    // 3. Concave multi-type diversity.
+    let div: f64 = 0.0
+    if km0 > 0.0 { div += std.f64.sqrt(km0) }
+    if km1 > 0.0 { div += std.f64.sqrt(km1) }
+    if km2 > 0.0 { div += std.f64.sqrt(km2) }
+    if km3 > 0.0 { div += std.f64.sqrt(km3) }
+    if km4 > 0.0 { div += 0.45 * std.f64.sqrt(km4) }
+    if km5 > 0.0 { div += 0.45 * std.f64.sqrt(km5) }
+    if km6 > 0.0 { div += 0.45 * std.f64.sqrt(km6) }
+
+    // 4. Prerequisite dependency closure.
+    let dep: f64 = 0.0
+    for i in 0..m {
+        let phi_u = states[i].fidelity()
+        if phi_u <= 0.0 || candidates[i].prereq_indices.is_empty() { continue }
+        for pi in candidates[i].prereq_indices {
+            let phi_v = states[pi].fidelity()
+            if phi_v > 0.0 {
+                dep += std.f64.min(phi_u, phi_v) * candidates[i].score
+            }
+        }
+    }
+
+    states[idx] = prev
+    let new_obj = cfg.w_relevance * rel + cfg.w_coverage * cov + cfg.w_diversity * div + cfg.w_dependency * dep
+    std.f64.max(new_obj - current_obj, 0.0)
+}
+
+priv fn evaluate_objective(
+    candidates: Vec<CandidateMeta>,
+    sim: Vec<f64>,
+    m: u64,
+    states: Vec<TierState>,
+    cfg: PackerConfig,
+) -> f64 {
+    let rel: f64 = 0.0
+    let km0: f64 = 0.0
+    let km1: f64 = 0.0
+    let km2: f64 = 0.0
+    let km3: f64 = 0.0
+    let km4: f64 = 0.0
+    let km5: f64 = 0.0
+    let km6: f64 = 0.0
+    for i in 0..m {
+        let phi = states[i].fidelity()
+        if phi > 0.0 {
+            let max_prior: f64 = 0.0
+            let row = i * m
+            for k in 0..i {
+                if states[k] != .None {
+                    let s = sim[row + k]
+                    if s > max_prior { max_prior = s }
+                }
+            }
+            let novelty = std.f64.max(1.0 - max_prior * max_prior, 0.02)
+            let contrib = candidates[i].score * phi * novelty
+            rel += contrib
+            match candidates[i].kind.packing_order() {
+                0 => km0 += contrib
+                1 => km1 += contrib
+                2 => km2 += contrib
+                3 => km3 += contrib
+                4 => km4 += contrib
+                5 => km5 += contrib
+                _ => km6 += contrib
+            }
+        }
+    }
+    let cov: f64 = 0.0
+    for j in 0..m {
+        let best_rep: f64 = 0.0
+        for i in 0..m {
+            let phi = states[i].fidelity()
+            if phi > 0.0 {
+                let rep = sim[i * m + j] * phi
+                if rep > best_rep { best_rep = rep }
+            }
+        }
+        cov += candidates[j].score * best_rep
+    }
+    let div: f64 = 0.0
+    if km0 > 0.0 { div += std.f64.sqrt(km0) }
+    if km1 > 0.0 { div += std.f64.sqrt(km1) }
+    if km2 > 0.0 { div += std.f64.sqrt(km2) }
+    if km3 > 0.0 { div += std.f64.sqrt(km3) }
+    if km4 > 0.0 { div += 0.45 * std.f64.sqrt(km4) }
+    if km5 > 0.0 { div += 0.45 * std.f64.sqrt(km5) }
+    if km6 > 0.0 { div += 0.45 * std.f64.sqrt(km6) }
+
+    let dep: f64 = 0.0
+    for i in 0..m {
+        let phi_u = states[i].fidelity()
+        if phi_u <= 0.0 || candidates[i].prereq_indices.is_empty() { continue }
+        for pi in candidates[i].prereq_indices {
+            let phi_v = states[pi].fidelity()
+            if phi_v > 0.0 { dep += std.f64.min(phi_u, phi_v) * candidates[i].score }
+        }
+    }
+    cfg.w_relevance * rel + cfg.w_coverage * cov + cfg.w_diversity * div + cfg.w_dependency * dep
+}
+
+priv fn render_packet(
+    entries: Vec<PackedEntry>,
+    conflicts: Vec<agent_wiki.graph.ConflictAlert>,
+    pinned_section: str,
+    total_tokens: u64,
+    budget: u64,
+) -> str {
+    let b = std.text.Builder.with_capacity(1024)
+    b.push_str("# AgentWiki Context Packet ($total_tokens/$budget tokens)\n")
+    if !pinned_section.is_empty() {
+        b.push_str("\n")
+        b.push_str(pinned_section)
+    }
+    if !conflicts.is_empty() {
+        b.push_str("\n## Epistemic Conflict Alerts\n")
+        for a in conflicts {
+            b.push_str("- [CONFLICT] ${a.summary}\n")
+        }
+    }
+    let has_last = false
+    let last_kind: agent_wiki.model.NodeKind = .Fact
+    for e in entries {
+        if !has_last || last_kind != e.kind {
+            b.push_str("\n## ${std.text.ascii_upper_str(e.kind.as_str())}\n")
+            last_kind = e.kind
+            has_last = true
+        }
+        b.push_str("- (${e.node_id.label()}, ${e.tier.as_str()}, ${e.tokens}t) ${e.text}\n")
+        for w in e.pitfall_warnings {
+            b.push_str("  - WARNING: $w\n")
+        }
+    }
+    b.finish()
+}
+
+priv fn render_cache_aligned_packet(
+    entries: Vec<PackedEntry>,
+    conflicts: Vec<agent_wiki.graph.ConflictAlert>,
+    pinned_section: str,
+    pinned_tokens: u64,
+    total_tokens: u64,
+    budget: u64,
+) -> (str, u64, u64) {
+    let stable: Vec<u64> = []
+    let volatile: Vec<u64> = []
+    for i in 0..entries.len() {
+        if entries[i].kind is .Fact | .Episode { volatile.push(i) } else { stable.push(i) }
+    }
+    stable.sort_by { a, b =>
+        let oa = entries[a].kind.packing_order()
+        let ob = entries[b].kind.packing_order()
+        if oa < ob { .Less } else if oa > ob { .Greater }
+        else if entries[a].node_id.raw < entries[b].node_id.raw { .Less }
+        else if entries[a].node_id.raw > entries[b].node_id.raw { .Greater }
+        else { .Equal }
+    }
+    volatile.sort_by { a, b =>
+        let oa = entries[a].kind.packing_order()
+        let ob = entries[b].kind.packing_order()
+        if oa < ob { .Less } else if oa > ob { .Greater }
+        else if entries[a].node_id.raw < entries[b].node_id.raw { .Less }
+        else if entries[a].node_id.raw > entries[b].node_id.raw { .Greater }
+        else { .Equal }
+    }
+
+    let pref = std.text.Builder.with_capacity(512)
+    pref.push_str("# AgentWiki Stable Context Prefix\n")
+    let stable_tokens = pinned_tokens
+    if !pinned_section.is_empty() {
+        pref.push_str("\n")
+        pref.push_str(pinned_section)
+    }
+    let has_last = false
+    let last_kind: agent_wiki.model.NodeKind = .Fact
+    for idx in stable {
+        let e = entries[idx]
+        if !has_last || last_kind != e.kind {
+            pref.push_str("\n## ${std.text.ascii_upper_str(e.kind.as_str())}\n")
+            last_kind = e.kind
+            has_last = true
+        }
+        pref.push_str("- (${e.node_id.label()}, ${e.tier.as_str()}) ${e.text}\n")
+        for w in e.pitfall_warnings { pref.push_str("  - WARNING: $w\n") }
+        stable_tokens += e.tokens
+    }
+    let prefix_str = pref.finish()
+    let prefix_hash = fnv1a_64_str(prefix_str)
+
+    let out = std.text.Builder.with_capacity(prefix_str.len() + 512)
+    out.push_str(prefix_str)
+    out.push_str("\n<!-- CACHE_BREAKPOINT -->\n")
+    out.push_str("# Turn-Specific Dynamic Context ($total_tokens/$budget tokens, stable_prefix=${stable_tokens}t)\n")
+    if !conflicts.is_empty() {
+        out.push_str("## Epistemic Conflict Alerts\n")
+        for a in conflicts { out.push_str("- [CONFLICT] ${a.summary}\n") }
+    }
+    let has_v = false
+    let last_vk: agent_wiki.model.NodeKind = .Fact
+    for idx in volatile {
+        let e = entries[idx]
+        if !has_v || last_vk != e.kind {
+            out.push_str("\n## ${std.text.ascii_upper_str(e.kind.as_str())}\n")
+            last_vk = e.kind
+            has_v = true
+        }
+        out.push_str("- (${e.node_id.label()}, ${e.tier.as_str()}, ${e.tokens}t) ${e.text}\n")
+    }
+    (out.finish(), prefix_hash, stable_tokens)
+}

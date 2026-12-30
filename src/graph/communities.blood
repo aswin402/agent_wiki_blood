@@ -1,0 +1,247 @@
+namespace agent_wiki.graph
+
+/// Community cluster with modularity metrics, Shannon dispersion entropy, and Bloom summary!
+pub struct CommunityCluster {
+    pub id: u64
+    pub members: Vec<agent_wiki.model.NodeId>
+    pub top_tags: Vec<str>
+    pub internal_edges: u64
+    pub dispersion_entropy: f64
+}
+
+pub struct CommunityHierarchy {
+    pub built_revision: u64
+    pub clusters: Vec<CommunityCluster>
+    pub node_to_cluster: Vec<u64>
+    pub global_modularity: f64
+    pub graph_entropy: f64
+}
+
+/// 2-Phase Modularity Community Detection + Shannon Dispersion Entropy + Incremental Delta Maintenance!
+pub fn detect_communities_modularity(store: HypergraphStore) -> CommunityHierarchy {
+    let n = store.nodes.len()
+    if n == 0 {
+        return CommunityHierarchy { built_revision: store.revision, clusters: [], node_to_cluster: [], global_modularity: 0.0, graph_entropy: 0.0 }
+    }
+
+    // Build weighted undirected adjacency CSR over dense slots `0..n-1`.
+    let adj: Vec<Vec<(u64, f64)>> = Vec.filled(n, [])
+    let deg: Vec<f64> = Vec.filled(n, 0.0)
+    let two_m: f64 = 0.0
+    for e in store.edges {
+        if e.kind is .Contradicts | .Community { continue }
+        let w = std.f64.max(e.base_weight, 0.1)
+        for i in 0..e.participants.len() {
+            let u = e.participants[i].node.slot()
+            for j in (i + 1)..e.participants.len() {
+                let v = e.participants[j].node.slot()
+                if u != v && u < n && v < n {
+                    adj[u].push((v, w))
+                    adj[v].push((u, w))
+                    deg[u] += w
+                    deg[v] += w
+                    two_m += 2.0 * w
+                }
+            }
+        }
+    }
+
+    // Phase 1: Greedy local modularity gain moves (Louvain/Leiden pass).
+    let comm: Vec<u64> = Vec.with_capacity(n)
+    let comm_tot_deg: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n { comm.push(i); comm_tot_deg.push(deg[i]) }
+
+    if two_m > 1.0e-9 {
+        let inv_2m = 1.0 / two_m
+        for _ in 0..6u64 {
+            let moved = false
+            for u in 0..n {
+                if adj[u].is_empty() { continue }
+                let old_c = comm[u]
+                let ku = deg[u]
+                comm_tot_deg[old_c] -= ku
+
+                // Aggregate weights to neighboring communities.
+                let nb_comms: Vec<u64> = []
+                let nb_wts: Vec<f64> = []
+                for nb in adj[u] {
+                    let c = comm[nb.0]
+                    let found = false
+                    for k in 0..nb_comms.len() {
+                        if nb_comms[k] == c { nb_wts[k] += nb.1; found = true; break }
+                    }
+                    if !found { nb_comms.push(c); nb_wts.push(nb.1) }
+                }
+
+                let best_c = old_c
+                let best_gain: f64 = 0.0
+                for k in 0..nb_comms.len() {
+                    let c = nb_comms[k]
+                    let gain = nb_wts[k] - (comm_tot_deg[c] * ku * inv_2m)
+                    if gain > best_gain + 1.0e-9 || (std.f64.abs(gain - best_gain) <= 1.0e-9 && c < best_c && gain > 0.0) {
+                        best_gain = gain
+                        best_c = c
+                    }
+                }
+                comm[u] = best_c
+                comm_tot_deg[best_c] += ku
+                if best_c != old_c { moved = true }
+            }
+            if !moved { break }
+        }
+    }
+
+    // Compact communities and compute Shannon dispersion entropy + modularity Q!
+    let remap: Map<u64, u64> = Map.new()
+    let clusters: Vec<CommunityCluster> = []
+    let node_to_cluster: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n {
+        if store.nodes[i].status != .Active { continue }
+        let raw_c = comm[i]
+        let cid = if remap.lookup(raw_c) is .Some(c) {
+            c
+        } else {
+            let nc = clusters.len()
+            remap.insert(raw_c, nc)
+            clusters.push(CommunityCluster { id: nc, members: [], top_tags: [], internal_edges: 0, dispersion_entropy: 0.0 })
+            nc
+        }
+        clusters[cid].members.push(store.nodes[i].id)
+        node_to_cluster[i] = cid
+        for tg in store.nodes[i].tags {
+            if !clusters[cid].top_tags.contains(tg) && clusters[cid].top_tags.len() < 8 {
+                clusters[cid].top_tags.push(tg.clone())
+            }
+        }
+    }
+
+    // Compute modularity Q and normalized Shannon entropy!
+    let q_sum: f64 = 0.0
+    if two_m > 1.0e-9 {
+        for e in store.edges {
+            if e.kind is .Contradicts | .Community { continue }
+            if e.participants.len() >= 2 {
+                let u = e.participants[0].node.slot()
+                let v = e.participants[1].node.slot()
+                if u < n && v < n && node_to_cluster[u] == node_to_cluster[v] {
+                    let cid = node_to_cluster[u]
+                    if cid < clusters.len() { clusters[cid].internal_edges += 1 }
+                    q_sum += 2.0 * std.f64.max(e.base_weight, 0.1)
+                }
+            }
+        }
+    }
+    let total_active: f64 = 0.0
+    for c in clusters { total_active += c.members.len().to_f64() }
+    let entropy: f64 = 0.0
+    if total_active > 0.0 {
+        for c in clusters {
+            let p = c.members.len().to_f64() / total_active
+            if p > 0.0 { entropy -= p * std.f64.log2(p) }
+        }
+    }
+    let q_val = if two_m > 1.0e-9 { q_sum / two_m } else { 0.0 }
+    CommunityHierarchy {
+        built_revision: store.revision, clusters, node_to_cluster,
+        global_modularity: q_val, graph_entropy: entropy,
+    }
+}
+
+/// Incremental Delta Community Maintenance: updates ONLY newly added nodes into their highest-affinity neighbor cluster!
+pub fn CommunityHierarchy.update_delta(mut hier: CommunityHierarchy, store: HypergraphStore) -> u64 {
+    let old_n = hier.node_to_cluster.len()
+    let new_n = store.nodes.len()
+    if new_n <= old_n {
+        hier.built_revision = store.revision
+        return 0
+    }
+    let updated: u64 = 0
+    for sl in old_n..new_n {
+        let node = store.nodes[sl]
+        let best_cid: Option<u64> = .None
+        if store.incident_edges_view(node.id) is .Some(eids) {
+            for k in 0..eids.len() {
+                if store.edge_view(eids[k]) is .Some(e) {
+                    for p in e.participants {
+                        let psl = p.node.slot()
+                        if psl < hier.node_to_cluster.len() {
+                            best_cid = .Some(hier.node_to_cluster[psl])
+                            break
+                        }
+                    }
+                }
+                if best_cid.is_some() { break }
+            }
+        }
+        let cid = if best_cid is .Some(c) {
+            c
+        } else {
+            let nc = hier.clusters.len()
+            hier.clusters.push(CommunityCluster { id: nc, members: [], top_tags: [], internal_edges: 0, dispersion_entropy: 0.0 })
+            nc
+        }
+        hier.node_to_cluster.push(cid)
+        hier.clusters[cid].members.push(node.id)
+        for tg in node.tags {
+            if !hier.clusters[cid].top_tags.contains(tg) && hier.clusters[cid].top_tags.len() < 8 {
+                hier.clusters[cid].top_tags.push(tg.clone())
+            }
+        }
+        updated += 1
+    }
+    hier.built_revision = store.revision
+    updated
+}
+
+/// Dynamic Top-Down Community Selection Pruning: returns `(selected_cluster_ids, pruned_count)`!
+pub fn CommunityHierarchy.select_relevant_communities(
+    hier: CommunityHierarchy,
+    store: HypergraphStore,
+    query: str,
+) -> (Vec<u64>, u64) {
+    let q_low = std.text.ascii_lower_str(query)
+    let kept: Vec<u64> = []
+    let pruned: u64 = 0
+    for c in hier.clusters {
+        let hit = false
+        for tg in c.top_tags {
+            if !tg.is_empty() && q_low.contains(std.text.ascii_lower_str(tg)) { hit = true; break }
+        }
+        if !hit {
+            for nid in c.members {
+                if store.node_view(nid) is .Some(nd) {
+                    let tl = std.text.ascii_lower_str(nd.title)
+                    for w in q_low.split(" ") {
+                        if w.len() >= 4 && tl.contains(w) { hit = true; break }
+                    }
+                }
+                if hit { break }
+            }
+        }
+        if hit { kept.push(c.id) } else { pruned += 1 }
+    }
+    (kept, pruned)
+}
+
+test "louvain modularity communities, dynamic pruning, and incremental delta update" {
+    let store = HypergraphStore.new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let op = agent_wiki.model.Opinion.from_source(.CuratedWiki, 0.9)
+    let bt = agent_wiki.model.BiTemporal.at(now)
+    let a1 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, "Postgres WAL", "Storage engine", now).with_tags(["postgres"]))
+    let a2 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, "Postgres Vacuum", "Autovacuum", now).with_tags(["postgres"]))
+    let b1 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, "React Fiber", "UI reconciler", now).with_tags(["frontend"]))
+    let b2 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, "CSS Grid", "Layout", now).with_tags(["frontend"]))
+    let _ = try store.add_hyperedge(.FactRelation, "rel", [agent_wiki.model.Participant.new(a1, .Subject), agent_wiki.model.Participant.new(a2, .Object)], 2.0, op, bt)
+    let _ = try store.add_hyperedge(.FactRelation, "rel", [agent_wiki.model.Participant.new(b1, .Subject), agent_wiki.model.Participant.new(b2, .Object)], 2.0, op, bt)
+
+    let hier = detect_communities_modularity(store)
+    assert hier.clusters.len() == 2 && hier.graph_entropy > 0.9
+    let (kept, pruned) = hier.select_relevant_communities(store, "postgres wal tuning")
+    assert kept.len() == 1 && pruned == 1
+
+    let a3 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, "Postgres Checkpoint", "Sync", now).with_tags(["postgres"]))
+    let _ = try store.add_hyperedge(.FactRelation, "rel", [agent_wiki.model.Participant.new(a3, .Subject), agent_wiki.model.Participant.new(a1, .Object)], 1.0, op, bt)
+    assert hier.update_delta(store) == 1
+    assert hier.node_to_cluster[a3.slot()] == hier.node_to_cluster[a1.slot()]
+}

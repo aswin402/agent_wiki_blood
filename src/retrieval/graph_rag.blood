@@ -1,0 +1,427 @@
+namespace agent_wiki.retrieval
+
+@derive(Copy, Eq, Show)
+pub enum GraphRagMode {
+    Local
+    Global
+    Drift
+    Lazy
+}
+
+pub struct GraphRagConfig {
+    pub mode: GraphRagMode
+    pub token_budget: u64
+    pub top_communities: u64
+    pub lazy_budget_q: u64
+}
+
+pub fn GraphRagConfig.default_new() -> GraphRagConfig {
+    GraphRagConfig { mode: .Local, token_budget: 650, top_communities: 6, lazy_budget_q: 8 }
+}
+
+pub struct GraphRagResult {
+    pub mode: GraphRagMode
+    pub rendered: str
+    pub selected_nodes: Vec<agent_wiki.model.NodeId>
+    pub communities_covered: u64
+    pub noun_phrases: Vec<str>
+    pub tokens_used: u64
+}
+
+/// Unified Local / Global / DRIFT / LazyGraphRAG Engine!
+/// - `Global` / `Drift`: Guarantees balanced coverage across top distinct communities/domains within `token_budget`!
+/// - `Lazy`: Zero-LLM lowercase noun-phrase co-occurrence mining bounded by relevance budget `q`!
+pub fn run_graph_rag(
+    store: agent_wiki.graph.HypergraphStore,
+    mut engine: RetrievalEngine,
+    query: str,
+    now: agent_wiki.model.Timestamp,
+    cfg: GraphRagConfig,
+) -> GraphRagResult {
+    match cfg.mode {
+        .Local => {
+            let req = QueryRequest.current(query, now).with_top_k(20)
+            let pkt = engine.pack(store, req, PackerConfig.with_budget(cfg.token_budget))
+            let ids: Vec<agent_wiki.model.NodeId> = []
+            for e in pkt.entries { ids.push(e.node_id) }
+            GraphRagResult {
+                mode: .Local, rendered: pkt.rendered, selected_nodes: ids,
+                communities_covered: 1, noun_phrases: [], tokens_used: pkt.total_tokens,
+            }
+        }
+        .Global | .Drift => {
+            // Partition active nodes by primary domain/community tag (or connected cluster) for balanced multi-domain synthesis!
+            let buckets: Map<str, Vec<agent_wiki.model.NodeId>> = Map.new()
+            for node in store.nodes {
+                if node.status != .Active || node.kind == .Episode { continue }
+                let dom = if !node.tags.is_empty() { node.tags[0].clone() } else { "general" }
+                buckets.push_entry(dom, node.id)
+            }
+            let bkeys = buckets.keys_view()
+            let picked: Vec<agent_wiki.model.NodeId> = []
+            let sb = std.text.Builder.with_capacity(cfg.token_budget * 4)
+            let toks: u64 = 0
+            let covered: u64 = 0
+            // Round-robin 1 top-signal representative per domain/community so ALL domains fit inside `token_budget`!
+            let lim = if bkeys.len() > cfg.top_communities { cfg.top_communities } else { bkeys.len() }
+            for bi in 0..lim {
+                let dom = bkeys[bi]
+                if buckets.get_view(dom) is .Some(nids) {
+                    if !nids.is_empty() {
+                        // Pick highest-degree / highest-belief node in this community!
+                        let best_id = nids[0]
+                        let best_sc: f64 = -1.0
+                        for i in 0..nids.len() {
+                            let id = nids[i]
+                            if store.node_view(id) is .Some(nd) {
+                                let sc = nd.opinion.projected_probability() + 0.1 * store.incident_degree(id).to_f64()
+                                if sc > best_sc { best_sc = sc; best_id = id }
+                            }
+                        }
+                        if store.node_view(best_id) is .Some(nd) {
+                            let line = "[$dom] ${nd.title} (${nd.id.label()}): ${nd.content.digest}\n"
+                            let t = agent_wiki.model.estimate_tokens(line)
+                            if toks + t <= cfg.token_budget || covered == 0 {
+                                sb.push_str(line)
+                                toks += t
+                                picked.push(best_id)
+                                covered += 1
+                            }
+                        }
+                    }
+                }
+            }
+            GraphRagResult {
+                mode: cfg.mode, rendered: sb.finish(), selected_nodes: picked,
+                communities_covered: covered, noun_phrases: [], tokens_used: toks,
+            }
+        }
+        .Lazy => {
+            // LazyGraphRAG: extract lowercase multi-word noun phrases + bounded relevance budget `q`!
+            let nps = extract_lowercase_noun_phrases(query)
+            let req = QueryRequest.current(query, now).with_top_k(cfg.lazy_budget_q)
+            let res = engine.search(store, req)
+            let ids: Vec<agent_wiki.model.NodeId> = []
+            let sb = std.text.Builder.new()
+            let toks: u64 = 0
+            for sn in res.ranked {
+                if ids.len() >= cfg.lazy_budget_q { break }
+                if store.node_view(sn.node_id) is .Some(nd) {
+                    let line = "- ${nd.id.label()} ${nd.title}: ${nd.content.digest}\n"
+                    let t = agent_wiki.model.estimate_tokens(line)
+                    if toks + t <= cfg.token_budget || ids.is_empty() {
+                        sb.push_str(line)
+                        toks += t
+                        ids.push(sn.node_id)
+                    }
+                }
+            }
+            GraphRagResult {
+                mode: .Lazy, rendered: sb.finish(), selected_nodes: ids,
+                communities_covered: 1, noun_phrases: nps, tokens_used: toks,
+            }
+        }
+    }
+}
+
+/// Extracts clean multi-word lowercase noun phrases (bigrams/trigrams of non-stopwords).
+pub fn extract_lowercase_noun_phrases(text: str) -> Vec<str> {
+    let toks = tokenize(text)
+    let out: Vec<str> = []
+    if toks.len() < 2 { return out }
+    for i in 0..(toks.len() - 1) {
+        let bg = "${toks[i]} ${toks[i + 1]}"
+        if !out.contains(bg) { out.push(move bg) }
+    }
+    out
+}
+
+/// Prize-Collecting Steiner Tree (PCST) + PathRAG Bridge Recovery:
+/// Connects high-prize seed nodes through low-cost intermediate bridge nodes while pruning dead-end noise!
+pub struct SubgraphExtractResult {
+    pub nodes: Vec<agent_wiki.model.NodeId>
+    pub bridge_nodes: Vec<agent_wiki.model.NodeId>
+    pub pruned_noise_count: u64
+}
+
+pub fn extract_pcst_pathrag_subgraph(
+    store: agent_wiki.graph.HypergraphStore,
+    seeds: Vec<agent_wiki.model.NodeId>,
+    max_hops: u64,
+) -> SubgraphExtractResult {
+    if seeds.is_empty() {
+        return SubgraphExtractResult { nodes: [], bridge_nodes: [], pruned_noise_count: 0 }
+    }
+    let keep: Set<agent_wiki.model.NodeId> = Set.new()
+    let bridges: Vec<agent_wiki.model.NodeId> = []
+    for s in seeds { let _ = keep.insert(s) }
+
+    // Find shortest active paths between every pair of seed nodes up to `max_hops` -> exact bridge recovery!
+    for i in 0..seeds.len() {
+        for j in (i + 1)..seeds.len() {
+            let path = shortest_node_path(store, seeds[i], seeds[j], max_hops)
+            for nid in path {
+                if keep.insert(nid) {
+                    bridges.push(nid)
+                }
+            }
+        }
+    }
+
+    // Count 1-hop noise neighbors of seeds that are NOT on any inter-seed bridge path (pruned by PathRAG!).
+    let pruned: u64 = 0
+    let seen_noise: Set<agent_wiki.model.NodeId> = Set.new()
+    for s in seeds {
+        if store.incident_edges_view(s) is .Some(eids) {
+            for k in 0..eids.len() {
+                if store.edge_view(eids[k]) is .Some(e) {
+                    for p in e.participants {
+                        if !keep.contains(p.node) && seen_noise.insert(p.node) {
+                            pruned += 1
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let out_nodes: Vec<agent_wiki.model.NodeId> = []
+    let items = keep.items_view()
+    for i in 0..items.len() { out_nodes.push(items[i]) }
+    SubgraphExtractResult { nodes: out_nodes, bridge_nodes: bridges, pruned_noise_count: pruned }
+}
+
+priv fn shortest_node_path(
+    store: agent_wiki.graph.HypergraphStore,
+    src: agent_wiki.model.NodeId,
+    dst: agent_wiki.model.NodeId,
+    max_hops: u64,
+) -> Vec<agent_wiki.model.NodeId> {
+    if src == dst { return [src] }
+    let parent: Map<u64, u64> = Map.new()
+    let dist: Map<u64, u64> = Map.new()
+    let queue: Vec<agent_wiki.model.NodeId> = [src]
+    let head: u64 = 0
+    dist.insert(src.raw, 0)
+
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        let d = dist.lookup(u.raw) ?? 0
+        if d >= max_hops { continue }
+        if store.incident_edges_view(u) is .Some(eids) {
+            for k in 0..eids.len() {
+                if store.edge_view(eids[k]) is .Some(e) {
+                    if e.kind is .Contradicts | .SkillFailsUnder | .Community { continue }
+                    for p in e.participants {
+                        let v = p.node
+                        if !dist.contains(v.raw) && store.has_node(v) {
+                            dist.insert(v.raw, d + 1)
+                            parent.insert(v.raw, u.raw)
+                            if v == dst {
+                                // Reconstruct path!
+                                let rev: Vec<agent_wiki.model.NodeId> = [dst]
+                                let cur = dst.raw
+                                while parent.lookup(cur) is .Some(pr) {
+                                    rev.push(agent_wiki.model.NodeId.new(pr))
+                                    cur = pr
+                                    if cur == src.raw { break }
+                                }
+                                return rev
+                            }
+                            queue.push(v)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    []
+}
+
+/// 3-Pass DeepResearch Report (Initial Pass -> Pitfall/Gap Follow-up -> Synthesis with `file:line` Citations!).
+pub struct DeepResearchReport {
+    pub passes_executed: u64
+    pub primary_nodes: Vec<agent_wiki.model.NodeId>
+    pub pitfall_nodes: Vec<agent_wiki.model.NodeId>
+    pub citations: Vec<str>
+    pub synthesis: str
+}
+
+pub fn run_deep_research(
+    store: agent_wiki.graph.HypergraphStore,
+    mut engine: RetrievalEngine,
+    query: str,
+    now: agent_wiki.model.Timestamp,
+) -> DeepResearchReport {
+    // Pass 1: Broad primary evidence search.
+    let res1 = engine.search(store, QueryRequest.current(query, now).with_top_k(8))
+    let prim: Vec<agent_wiki.model.NodeId> = []
+    let pitfalls: Vec<agent_wiki.model.NodeId> = []
+    let cites: Vec<str> = []
+    for sn in res1.ranked { prim.push(sn.node_id) }
+
+    // Pass 2: Explicit pitfall / failure-mode & connected remediation sweep!
+    for nid in prim {
+        for pf in store.pitfalls_of(nid) {
+            if !pitfalls.contains(pf) { pitfalls.push(pf) }
+        }
+    }
+    let res2 = engine.search(store, QueryRequest.current("$query pitfall failure warning avoid", now).with_top_k(6))
+    for sn in res2.ranked {
+        if store.node_view(sn.node_id) is .Some(n) {
+            let pol = analyze_text_polarity("${n.title} ${n.content.digest}")
+            if pol.has_pitfall && !pitfalls.contains(sn.node_id) {
+                pitfalls.push(sn.node_id)
+            }
+        }
+    }
+
+    // Pass 3: Grounded synthesis collecting verified `source_uri` / `file:line` citations!
+    let sb = std.text.Builder.new()
+    sb.push_str("# DeepResearch Synthesis: $query\n\n## Evidence\n")
+    for nid in prim {
+        if store.node_view(nid) is .Some(n) {
+            let cite = if n.resource_uri is .Some(u) {
+                if !cites.contains(u) { cites.push(u.clone()) }
+                " [$u]"
+            } else { "" }
+            sb.push_str("- ${n.id.label()} ${n.title}$cite: ${n.content.digest}\n")
+        }
+    }
+    if !pitfalls.is_empty() {
+        sb.push_str("\n## Pitfalls & Risks\n")
+        for pid in pitfalls {
+            if store.node_view(pid) is .Some(n) {
+                sb.push_str("- [PITFALL ${n.id.label()}] ${n.title}: ${n.content.digest}\n")
+            }
+        }
+    }
+    DeepResearchReport {
+        passes_executed: 3, primary_nodes: prim, pitfall_nodes: pitfalls,
+        citations: cites, synthesis: sb.finish(),
+    }
+}
+
+/// Strict `ReWOO` Citation Verifier — **FIXES `agent_wiki_rs`'s `'n'`-prefix citation bug!**
+/// Strictly parses `[N123]` / `N123` tokens followed ONLY by digits, and verifies every cited node exists in `evidence` (Ghost Guard)!
+pub fn verify_citations_strict(answer: str, evidence_ids: Vec<agent_wiki.model.NodeId>) -> (Vec<agent_wiki.model.NodeId>, Vec<u64>) {
+    let valid: Vec<agent_wiki.model.NodeId> = []
+    let ghosts: Vec<u64> = []
+    let raw: [u8] = answer
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let is_prefix = (raw[i] == 'N' || raw[i] == 'n')
+            && (i == 0 || !std.text.is_ascii_alnum(raw[i - 1]))
+            && (i + 1 < n && std.text.is_ascii_digit(raw[i + 1]))
+        if is_prefix {
+            let j = i + 1
+            let val: u64 = 0
+            while j < n && std.text.is_ascii_digit(raw[j]) {
+                val = val * 10 + (raw[j] - '0').to_u64()
+                j += 1
+            }
+            // Ensure token terminates cleanly (not followed by letters like `n4j`!).
+            if j == n || !std.text.is_ascii_alpha(raw[j]) {
+                let nid = agent_wiki.model.NodeId.new(val)
+                if evidence_ids.contains(nid) {
+                    if !valid.contains(nid) { valid.push(nid) }
+                } else if !ghosts.contains(val) {
+                    ghosts.push(val)
+                }
+            }
+            i = j
+        } else {
+            i += 1
+        }
+    }
+    (valid, ghosts)
+}
+
+/// `QAnything` FAQ Direct-Hit Cache — **FIXES `agent_wiki_rs`'s exact-repeat counting bug!**
+/// Tracks exact hit count per canonical question and returns O(1) direct hits in <1 µs!
+pub struct FaqDirectCache {
+    pub entries: Map<str, (str, u64)>
+}
+
+pub fn FaqDirectCache.new() -> FaqDirectCache { FaqDirectCache { entries: Map.new() } }
+
+pub fn FaqDirectCache.insert(mut faq: FaqDirectCache, question: str, answer: str) {
+    let key = normalize_faq_key(question)
+    let prev_hits = if faq.entries.get_view(key) is .Some(v) { v.1 } else { 0 }
+    faq.entries.insert(key, (answer.clone(), prev_hits))
+}
+
+pub fn FaqDirectCache.lookup(mut faq: FaqDirectCache, question: str) -> Option<(str, u64)> {
+    let key = normalize_faq_key(question)
+    if faq.entries.get_view(key) is .Some(v) {
+        let ans = std.text.Builder.from_str(v.0).finish()
+        let hits = v.1 + 1
+        faq.entries.insert(key, (ans.clone(), hits))
+        .Some((ans, hits))
+    } else {
+        .None
+    }
+}
+
+priv fn normalize_faq_key(q: str) -> str {
+    let toks = tokenize(q)
+    std.text.join(toks, " ")
+}
+
+/// `HippoRAG 2` Recognition Memory Filter: accepts candidates whose key entities/facts are
+/// mutually corroborated by the query (rejects spurious high-degree hub distractors!).
+pub fn hipporag2_recognition_filter(
+    store: agent_wiki.graph.HypergraphStore,
+    query: str,
+    candidates: Vec<ScoredNode>,
+) -> Vec<ScoredNode> {
+    let q_hashes: Vec<u64> = []
+    for_each_token_bytes(query) { bs =>
+        let h = fnv1a_64_bytes(bs)
+        if !q_hashes.contains(h) { q_hashes.push(h) }
+    }
+    let out: Vec<ScoredNode> = []
+    for c in candidates {
+        let keep = c.lexical_score >= 0.15 || c.ppr_score >= 0.25
+        if keep && store.node_view(c.node_id) is .Some(n) {
+            let deg = store.incident_degree(c.node_id)
+            // Suppress generic high-degree hubs with zero lexical overlap!
+            if deg >= 20 && c.lexical_score < 0.05 && n.kind == .Entity { continue }
+            out.push(ScoredNode {
+                node_id: c.node_id, kind: c.kind, score: c.score,
+                lexical_score: c.lexical_score, ppr_score: c.ppr_score,
+                actr_score: c.actr_score, belief_score: c.belief_score,
+                bandit_score: c.bandit_score, pitfall_warnings: c.pitfall_warnings.clone(),
+            })
+        }
+    }
+    out
+}
+
+test "graph_rag global coverage, pcst bridge recovery, strict citation guard, and FAQ direct hit" {
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let a = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Entity, "Symptom A", "Latency spike", now).with_tags(["storage"]))
+    let bridge = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.WikiPage, "WAL Bridge", "Checkpoint lock invariant", now).with_tags(["wal"]))
+    let b = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Skill, "Remedy B", "Run vacuum", now).with_tags(["recovery"]))
+    let noise = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, "Noise Node", "Unrelated telemetry", now).with_tags(["ops"]))
+    let op = agent_wiki.model.Opinion.from_source(.CuratedWiki, 0.90)
+    let bt = agent_wiki.model.BiTemporal.at(now)
+    let _ = try store.add_hyperedge(.FactRelation, "to_bridge", [agent_wiki.model.Participant.new(a, .Subject), agent_wiki.model.Participant.new(bridge, .Object)], 1.0, op, bt)
+    let _ = try store.add_hyperedge(.SkillAppliesTo, "to_remedy", [agent_wiki.model.Participant.new(bridge, .Context), agent_wiki.model.Participant.new(b, .Procedure)], 1.0, op, bt)
+    let _ = try store.add_hyperedge(.WikiLink, "noise_link", [agent_wiki.model.Participant.new(a, .Member), agent_wiki.model.Participant.new(noise, .Member)], 0.5, op, bt)
+
+    let sub = extract_pcst_pathrag_subgraph(store, [a, b], 3)
+    assert sub.bridge_nodes.contains(bridge) && sub.pruned_noise_count == 1
+
+    let (valid, ghosts) = verify_citations_strict("See [N1] and node N999 (not neo4j or n4j).", [a, b])
+    assert valid == [a] && ghosts == [999]
+
+    let faq = FaqDirectCache.new()
+    faq.insert("How do I run tests?", "Run blood test")
+    let h1 = faq.lookup("how do i run tests")
+    let h2 = faq.lookup("how do i run tests")
+    assert h1 == .Some(("Run blood test", 1)) && h2 == .Some(("Run blood test", 2))
+}

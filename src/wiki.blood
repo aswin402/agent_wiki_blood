@@ -1,0 +1,110 @@
+namespace agent_wiki
+
+/// Unified high-level facade for the Native Blood `AgentWiki` Cognitive-Spectral Hypergraph Engine.
+pub struct AgentWiki {
+    pub store: agent_wiki.graph.HypergraphStore
+    pub engine: agent_wiki.retrieval.RetrievalEngine
+    pub manifest: agent_wiki.ingest.SyncManifest
+}
+
+pub fn AgentWiki.new() -> AgentWiki {
+    AgentWiki {
+        store: agent_wiki.graph.HypergraphStore.new(),
+        engine: agent_wiki.retrieval.RetrievalEngine.default_new(),
+        manifest: agent_wiki.ingest.SyncManifest.new(),
+    }
+}
+
+pub fn AgentWiki.with_weights(weights: agent_wiki.retrieval.RetrievalWeights) -> AgentWiki {
+    AgentWiki {
+        store: agent_wiki.graph.HypergraphStore.new(),
+        engine: agent_wiki.retrieval.RetrievalEngine.new(weights),
+        manifest: agent_wiki.ingest.SyncManifest.new(),
+    }
+}
+
+pub fn AgentWiki.retain(
+    mut w: AgentWiki,
+    move draft: agent_wiki.model.NodeDraft,
+) -> agent_wiki.graph.RetainOutcome fails { WikiError } {
+    agent_wiki.graph.retain_node(mut w.store, move draft)?
+}
+
+pub fn AgentWiki.link(
+    mut w: AgentWiki,
+    kind: agent_wiki.model.EdgeKind,
+    label: str,
+    move participants: Vec<agent_wiki.model.Participant>,
+    weight: f64,
+    now: agent_wiki.model.Timestamp,
+) -> agent_wiki.model.EdgeId fails { WikiError } {
+    w.store.add_hyperedge(
+        kind,
+        label,
+        move participants,
+        weight,
+        agent_wiki.model.Opinion.default_observed(),
+        agent_wiki.model.BiTemporal.at(now),
+    )?
+}
+
+pub fn AgentWiki.search(
+    mut w: AgentWiki,
+    req: agent_wiki.retrieval.QueryRequest,
+) -> agent_wiki.retrieval.RetrievalResult {
+    w.engine.search(w.store, req)
+}
+
+pub fn AgentWiki.pack(
+    mut w: AgentWiki,
+    req: agent_wiki.retrieval.QueryRequest,
+    cfg: agent_wiki.retrieval.PackerConfig,
+) -> agent_wiki.retrieval.ContextPacket {
+    w.engine.pack(w.store, req, cfg)
+}
+
+pub fn AgentWiki.feedback(
+    mut w: AgentWiki,
+    move fb: agent_wiki.evolve.EpisodeFeedback,
+) -> agent_wiki.evolve.FeedbackSummary fails { WikiError } {
+    agent_wiki.evolve.record_episode_feedback(mut w.store, move fb)?
+}
+
+pub fn AgentWiki.dream(
+    mut w: AgentWiki,
+    now: agent_wiki.model.Timestamp,
+    cfg: agent_wiki.evolve.DreamConfig,
+) -> agent_wiki.evolve.DreamReport {
+    agent_wiki.evolve.run_dream_cycle(mut w.store, now, cfg)
+}
+
+pub fn AgentWiki.promote_candidates(
+    mut w: AgentWiki,
+    held_out: Vec<agent_wiki.evolve.ReplayCase>,
+) -> Vec<agent_wiki.evolve.GateDecision> {
+    agent_wiki.evolve.validate_and_promote_candidates(mut w.store, mut w.engine, held_out)
+}
+
+pub fn AgentWiki.meta_tune(
+    mut w: AgentWiki,
+    train: Vec<agent_wiki.evolve.ReplayCase>,
+    held_out: Vec<agent_wiki.evolve.ReplayCase>,
+) -> agent_wiki.evolve.MetaTuneReport {
+    agent_wiki.evolve.meta_tune_weights(w.store, mut w.engine, train, held_out)
+}
+
+pub fn AgentWiki.ingest_transcript(
+    mut w: AgentWiki,
+    raw: str,
+    default_ts: agent_wiki.model.Timestamp,
+) -> agent_wiki.ingest.TranscriptIngestReport fails { WikiError } {
+    agent_wiki.ingest.ingest_transcript_text(mut w.store, raw, default_ts)?
+}
+
+pub fn AgentWiki.sync_dir(
+    mut w: AgentWiki,
+    root: str,
+    now: agent_wiki.model.Timestamp,
+) -> agent_wiki.ingest.SyncReport needs { std.sys.Fs } fails { WikiError } {
+    agent_wiki.ingest.sync_directory(mut w.store, mut w.manifest, root, now)?
+}

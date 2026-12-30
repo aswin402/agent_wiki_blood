@@ -1,0 +1,242 @@
+namespace agent_wiki.io
+
+/// Typed incremental mutation persisted to the crash-safe append-only binary WAL.
+pub enum WalOp {
+    RetainNode(agent_wiki.model.NodeDraft)
+    AddEdge {
+        kind: agent_wiki.model.EdgeKind
+        label: str
+        participants: Vec<agent_wiki.model.Participant>
+        base_weight: f64
+        valid_from: agent_wiki.model.Timestamp
+        tx_from: agent_wiki.model.Timestamp
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct WalReplayReport {
+    pub records_replayed: u64
+    pub records_skipped_corrupt: u64
+    pub wal_bytes: u64
+}
+
+pub fn wal_path_for(snapshot_path: str) -> str {
+    "$snapshot_path.wal"
+}
+
+/// Encodes one length-prefixed, FNV-1a-checksummed binary WAL frame:
+/// `[magic: 2B "WL"] [len: u32 LE] [checksum: u64 LE] [payload: len bytes]`
+pub fn encode_wal_frame(op: WalOp) -> std.bytes.Bytes {
+    let payload = std.bytes.Bytes.with_capacity(256)
+    match op {
+        .RetainNode(d) => {
+            payload.push_byte(1)
+            payload.push_byte(match d.kind { .Fact => 0, .Entity => 1, .WikiPage => 2, .Skill => 3, .Workflow => 4, .Episode => 5, .RawSource => 6 })
+            payload.push_byte(match d.source_trust { .VerifiedTest => 0, .HumanSpec => 1, .CuratedWiki => 2, .AgentObserved => 3, .AgentInferred => 4, .Unverified => 5 })
+            write_varint(d.title.len(), mut payload)
+            payload.push_str(d.title)
+            write_varint(d.digest.len(), mut payload)
+            payload.push_str(d.digest)
+            write_varint(d.body.len(), mut payload)
+            payload.push_str(d.body)
+            write_varint(d.valid_from.raw, mut payload)
+            write_varint(d.tx_time.raw, mut payload)
+            payload.push_u64_le(d.confidence.to_bits())
+            write_varint(d.tags.len(), mut payload)
+            for t in d.tags {
+                write_varint(t.len(), mut payload)
+                payload.push_str(t)
+            }
+        }
+        .AddEdge { kind, label, participants, base_weight, valid_from, tx_from } => {
+            payload.push_byte(2)
+            payload.push_byte(kind.tag_u8())
+            write_varint(label.len(), mut payload)
+            payload.push_str(label)
+            write_varint(participants.len(), mut payload)
+            for p in participants {
+                write_varint(p.node.raw, mut payload)
+                payload.push_byte(match p.role {
+                    .Subject => 0, .Object => 1, .Context => 2, .Source => 3, .Older => 4,
+                    .Newer => 5, .Procedure => 6, .Precondition => 7, .Output => 8, .Member => 9
+                })
+                payload.push_u64_le(p.weight.to_bits())
+            }
+            payload.push_u64_le(base_weight.to_bits())
+            write_varint(valid_from.raw, mut payload)
+            write_varint(tx_from.raw, mut payload)
+        }
+    }
+
+    let csum = agent_wiki.retrieval.fnv1a_64_bytes(payload.view_of())
+    let frame = std.bytes.Bytes.with_capacity(14 + payload.len())
+    frame.push_byte('W')
+    frame.push_byte('L')
+    frame.push_u32_le(payload.len().to_u32())
+    frame.push_u64_le(csum)
+    frame.push_bytes(payload.view_of())
+    frame
+}
+
+/// Appends one checksummed WAL frame in O(1) directly via OS append handle (zero full-file rewrite!).
+pub fn append_wal_op(snapshot_path: str, op: WalOp) -> u64 needs { std.sys.Fs } fails { agent_wiki.WikiError } {
+    let wal_path = wal_path_for(snapshot_path)
+    let frame = encode_wal_frame(op)
+    let fd = std.sys.Fs.open(wal_path, .Append) catch {
+        e => fail agent_wiki.WikiError.Io(std.text.show(e))
+    }
+    let wres = try std.sys.Fs.write_all(fd, frame.view_of())
+    std.sys.Fs.close_quiet(move fd)
+    if wres is .Err(e) {
+        fail agent_wiki.WikiError.Io(std.text.show(e))
+    }
+    frame.len()
+}
+
+/// Replays all checksum-valid WAL frames into `store`, safely skipping any truncated/corrupt crash tail!
+pub fn replay_wal_into_store(
+    mut store: agent_wiki.graph.HypergraphStore,
+    wal_path: str,
+) -> WalReplayReport needs { std.sys.Fs } fails { agent_wiki.WikiError } {
+    let ex = std.sys.Fs.exists(wal_path) catch { _ => false }
+    if !ex {
+        return WalReplayReport { records_replayed: 0, records_skipped_corrupt: 0, wal_bytes: 0 }
+    }
+    let raw = std.sys.Fs.read(wal_path) catch {
+        e => fail agent_wiki.WikiError.Io(std.text.show(e))
+    }
+    replay_wal_bytes(mut store, raw.view_of())
+}
+
+pub fn replay_wal_bytes(mut store: agent_wiki.graph.HypergraphStore, buf: [u8]) -> WalReplayReport {
+    let cur: u64 = 0
+    let replayed: u64 = 0
+    let skipped: u64 = 0
+    let n = buf.len()
+
+    while cur < n {
+        if cur + 14 > n || buf[cur] != 'W' || buf[cur + 1] != 'L' {
+            skipped += 1
+            break
+        }
+        let plen: u64 = buf[cur + 2].to_u64()
+            | (buf[cur + 3].to_u64() << 8)
+            | (buf[cur + 4].to_u64() << 16)
+            | (buf[cur + 5].to_u64() << 24)
+        let csum: u64 = buf[cur + 6].to_u64()
+            | (buf[cur + 7].to_u64() << 8)
+            | (buf[cur + 8].to_u64() << 16)
+            | (buf[cur + 9].to_u64() << 24)
+            | (buf[cur + 10].to_u64() << 32)
+            | (buf[cur + 11].to_u64() << 40)
+            | (buf[cur + 12].to_u64() << 48)
+            | (buf[cur + 13].to_u64() << 56)
+        cur += 14
+        if cur + plen > n {
+            skipped += 1
+            break
+        }
+        let payload = buf[cur..(cur + plen)]
+        cur += plen
+        let actual = agent_wiki.retrieval.fnv1a_64_bytes(payload)
+        if actual != csum {
+            skipped += 1
+            continue
+        }
+        if (try apply_wal_payload(mut store, payload)) is .Ok(_) {
+            replayed += 1
+        } else {
+            skipped += 1
+        }
+    }
+    WalReplayReport { records_replayed: replayed, records_skipped_corrupt: skipped, wal_bytes: n }
+}
+
+priv fn apply_wal_payload(mut store: agent_wiki.graph.HypergraphStore, p: [u8]) fails { agent_wiki.WikiError } {
+    if p.is_empty() { fail agent_wiki.WikiError.Parse("empty wal op") }
+    let tag = p[0]
+    let cur: u64 = 1
+    if tag == 1 {
+        if cur + 2 > p.len() { fail agent_wiki.WikiError.Parse("truncated wal retain") }
+        let kind: agent_wiki.model.NodeKind = match p[cur] { 1 => .Entity, 2 => .WikiPage, 3 => .Skill, 4 => .Workflow, 5 => .Episode, 6 => .RawSource, _ => .Fact }
+        let trust: agent_wiki.model.SourceTrust = match p[cur + 1] { 0 => .VerifiedTest, 1 => .HumanSpec, 2 => .CuratedWiki, 3 => .AgentObserved, 4 => .AgentInferred, _ => .Unverified }
+        cur += 2
+        let title = read_wal_str(p, mut cur)?
+        let digest = read_wal_str(p, mut cur)?
+        let body = read_wal_str(p, mut cur)?
+        let vf = agent_wiki.model.Timestamp.new(read_varint(p, mut cur)?)
+        let _tx = read_varint(p, mut cur)?
+        let conf = read_wal_f64(p, mut cur)?
+        let tn = read_varint(p, mut cur)?
+        let tags: Vec<str> = Vec.with_capacity(tn)
+        for _ in 0..tn { tags.push(read_wal_str(p, mut cur)?) }
+        let _ = agent_wiki.graph.retain_node(
+            mut store,
+            agent_wiki.model.NodeDraft.new(kind, title, body, vf).with_digest(digest).with_tags(move tags).with_trust(trust, conf),
+        )?
+    } else if tag == 2 {
+        if cur >= p.len() { fail agent_wiki.WikiError.Parse("truncated wal edge") }
+        let ek = agent_wiki.model.EdgeKind.from_tag_u8(p[cur]) ?? .WikiLink
+        cur += 1
+        let label = read_wal_str(p, mut cur)?
+        let np = read_varint(p, mut cur)?
+        let parts: Vec<agent_wiki.model.Participant> = Vec.with_capacity(np)
+        for _ in 0..np {
+            let nid = agent_wiki.model.NodeId.new(read_varint(p, mut cur)?)
+            if cur >= p.len() { fail agent_wiki.WikiError.Parse("truncated wal role") }
+            let role: agent_wiki.model.ParticipantRole = match p[cur] {
+                0 => .Subject, 1 => .Object, 2 => .Context, 3 => .Source, 4 => .Older,
+                5 => .Newer, 6 => .Procedure, 7 => .Precondition, 8 => .Output, _ => .Member
+            }
+            cur += 1
+            let pw = read_wal_f64(p, mut cur)?
+            parts.push(agent_wiki.model.Participant.weighted(nid, role, pw))
+        }
+        let bw = read_wal_f64(p, mut cur)?
+        let vf = agent_wiki.model.Timestamp.new(read_varint(p, mut cur)?)
+        let tf = agent_wiki.model.Timestamp.new(read_varint(p, mut cur)?)
+        let _ = store.add_hyperedge(ek, label, move parts, bw, agent_wiki.model.Opinion.default_observed(), agent_wiki.model.BiTemporal.new(vf, tf))?
+    }
+}
+
+priv fn read_wal_str(p: [u8], mut cur: u64) -> str fails { agent_wiki.WikiError } {
+    let len = read_varint(p, mut cur)?
+    if cur + len > p.len() { fail agent_wiki.WikiError.Parse("truncated wal str") }
+    let s = std.text.from_utf8_slice(p[cur..(cur + len)]) catch {
+        _ => fail agent_wiki.WikiError.Parse("invalid utf8 in wal")
+    }
+    cur += len
+    s
+}
+
+priv fn read_wal_f64(p: [u8], mut cur: u64) -> f64 fails { agent_wiki.WikiError } {
+    if cur + 8 > p.len() { fail agent_wiki.WikiError.Parse("truncated wal f64") }
+    let bits: u64 = p[cur].to_u64()
+        | (p[cur + 1].to_u64() << 8)
+        | (p[cur + 2].to_u64() << 16)
+        | (p[cur + 3].to_u64() << 24)
+        | (p[cur + 4].to_u64() << 32)
+        | (p[cur + 5].to_u64() << 40)
+        | (p[cur + 6].to_u64() << 48)
+        | (p[cur + 7].to_u64() << 56)
+    cur += 8
+    std.f64.from_bits(bits)
+}
+
+test "wal crash recovery replays valid frames and safely skips corrupt tail" {
+    let s = agent_wiki.graph.HypergraphStore.new()
+    let t0 = agent_wiki.model.Timestamp.new(50)
+    let f1 = encode_wal_frame(.RetainNode(agent_wiki.model.NodeDraft.new(.Fact, "A", "Body A", t0)))
+    let f2 = encode_wal_frame(.RetainNode(agent_wiki.model.NodeDraft.new(.Fact, "B", "Body B", t0)))
+    let stream = std.bytes.Bytes.new()
+    stream.push_bytes(f1.view_of())
+    stream.push_bytes(f2.view_of())
+    // Append simulated truncated crash tail!
+    stream.push_str("WL")
+    stream.push_u32_le(153)
+    stream.push_str("corrupt_tail")
+    let rep = replay_wal_bytes(mut s, stream.view_of())
+    assert rep.records_replayed == 2
+    assert rep.records_skipped_corrupt == 1
+    assert s.node_count() == 2
+}

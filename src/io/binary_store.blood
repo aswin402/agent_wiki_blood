@@ -1,0 +1,389 @@
+namespace agent_wiki.io
+
+const AWBIN_VERSION: u16 = 2
+
+@derive(Eq, Show)
+pub struct BinarySnapshotInfo {
+    pub bytes: u64
+    pub nodes_count: u64
+    pub edges_count: u64
+    pub sha256_hex: str
+}
+
+/// Writes unsigned LEB128 varint directly into `out`.
+pub fn write_varint(v_in: u64, mut out: std.bytes.Bytes) {
+    let v = v_in
+    loop () {
+        let byte = (v & 0x7F).to_u8()
+        v = v >> 7
+        if v == 0 {
+            out.push_byte(byte)
+            break
+        }
+        out.push_byte(byte | 0x80)
+    }
+}
+
+/// Reads unsigned LEB128 varint from `buf` advancing `cur`.
+pub fn read_varint(buf: [u8], mut cur: u64) -> u64 fails { agent_wiki.WikiError } {
+    let result: u64 = 0
+    let shift: u64 = 0
+    loop () {
+        if cur >= buf.len() { fail agent_wiki.WikiError.Parse("truncated varint") }
+        let b = buf[cur]
+        cur += 1
+        result = result | ((b & 0x7F).to_u64() << shift)
+        if (b & 0x80) == 0 { return result }
+        shift += 7
+        if shift >= 64 { fail agent_wiki.WikiError.Parse("varint overflow") }
+    }
+}
+
+priv fn write_str_lp(s: str, mut out: std.bytes.Bytes) {
+    write_varint(s.len(), mut out)
+    out.push_str(s)
+}
+
+priv fn read_str_lp(buf: [u8], mut cur: u64) -> str fails { agent_wiki.WikiError } {
+    let len = read_varint(buf, mut cur)?
+    if cur + len > buf.len() { fail agent_wiki.WikiError.Parse("truncated string") }
+    let s = std.text.from_utf8_slice(buf[cur..(cur + len)]) catch {
+        _ => fail agent_wiki.WikiError.Parse("invalid utf-8 in binary snapshot")
+    }
+    cur += len
+    s
+}
+
+priv fn write_f64_le(x: f64, mut out: std.bytes.Bytes) {
+    out.push_u64_le(x.to_bits())
+}
+
+priv fn read_f64_le(buf: [u8], mut cur: u64) -> f64 fails { agent_wiki.WikiError } {
+    if cur + 8 > buf.len() { fail agent_wiki.WikiError.Parse("truncated f64") }
+    let bits: u64 = buf[cur].to_u64()
+        | (buf[cur + 1].to_u64() << 8)
+        | (buf[cur + 2].to_u64() << 16)
+        | (buf[cur + 3].to_u64() << 24)
+        | (buf[cur + 4].to_u64() << 32)
+        | (buf[cur + 5].to_u64() << 40)
+        | (buf[cur + 6].to_u64() << 48)
+        | (buf[cur + 7].to_u64() << 56)
+    cur += 8
+    std.f64.from_bits(bits)
+}
+
+priv fn sha256_bytes(data: [u8]) -> [u8; 32] {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    h.finish()
+}
+
+pub fn sha256_hex_str(digest: [u8; 32]) -> str {
+    let v: Vec<u8> = Vec.with_capacity(32)
+    for i in 0..32u64 { v.push(digest[i]) }
+    std.text.to_hex(v)
+}
+
+priv fn kind_to_u8(k: agent_wiki.model.NodeKind) -> u8 {
+    match k { .Fact => 0, .Entity => 1, .WikiPage => 2, .Skill => 3, .Workflow => 4, .Episode => 5, .RawSource => 6 }
+}
+priv fn u8_to_kind(b: u8) -> agent_wiki.model.NodeKind {
+    match b { 1 => .Entity, 2 => .WikiPage, 3 => .Skill, 4 => .Workflow, 5 => .Episode, 6 => .RawSource, _ => .Fact }
+}
+priv fn status_to_u8(s: agent_wiki.model.NodeStatus) -> u8 {
+    match s { .Active => 0, .Superseded => 1, .Disputed => 2, .Candidate => 3, .Archived => 4 }
+}
+priv fn u8_to_status(b: u8) -> agent_wiki.model.NodeStatus {
+    match b { 1 => .Superseded, 2 => .Disputed, 3 => .Candidate, 4 => .Archived, _ => .Active }
+}
+priv fn trust_to_u8(t: agent_wiki.model.SourceTrust) -> u8 {
+    match t { .VerifiedTest => 0, .HumanSpec => 1, .CuratedWiki => 2, .AgentObserved => 3, .AgentInferred => 4, .Unverified => 5 }
+}
+priv fn u8_to_trust(b: u8) -> agent_wiki.model.SourceTrust {
+    match b { 0 => .VerifiedTest, 1 => .HumanSpec, 2 => .CuratedWiki, 3 => .AgentObserved, 4 => .AgentInferred, _ => .Unverified }
+}
+priv fn role_to_u8(r: agent_wiki.model.ParticipantRole) -> u8 {
+    match r {
+        .Subject => 0, .Object => 1, .Context => 2, .Source => 3, .Older => 4,
+        .Newer => 5, .Procedure => 6, .Precondition => 7, .Output => 8, .Member => 9
+    }
+}
+priv fn u8_to_role(b: u8) -> agent_wiki.model.ParticipantRole {
+    match b {
+        0 => .Subject, 1 => .Object, 2 => .Context, 3 => .Source, 4 => .Older,
+        5 => .Newer, 6 => .Procedure, 7 => .Precondition, 8 => .Output, _ => .Member
+    }
+}
+
+/// Encodes a `HypergraphStore` directly into compact `AWBN` v2 binary bytes with hardware SHA-256 trailer!
+pub fn encode_binary_snapshot(store: agent_wiki.graph.HypergraphStore) -> (std.bytes.Bytes, BinarySnapshotInfo) {
+    let est = 64 + store.node_count() * 192 + store.edge_count() * 32
+    let out = std.bytes.Bytes.with_capacity(est)
+    // Header: "AWBN" + version u16 LE + flags u8
+    out.push_str("AWBN")
+    out.push_u16_le(AWBIN_VERSION)
+    out.push_byte(0)
+
+    // Section 1: Direct-typed nodes stream (zero intermediate JSON DOM!).
+    write_varint(store.node_count(), mut out)
+    for n in store.nodes {
+        write_varint(n.id.raw, mut out)
+        out.push_byte(kind_to_u8(n.kind))
+        out.push_byte(status_to_u8(n.status))
+        out.push_byte(trust_to_u8(n.source_trust))
+        write_str_lp(n.title, mut out)
+        write_str_lp(n.content.digest, mut out)
+        write_str_lp(n.content.full, mut out)
+        write_varint(n.temporal.valid_from.raw, mut out)
+        write_varint(n.temporal.tx_from.raw, mut out)
+        write_f64_le(n.opinion.belief, mut out)
+        write_f64_le(n.opinion.disbelief, mut out)
+        write_f64_le(n.opinion.uncertainty, mut out)
+        write_f64_le(n.opinion.base_rate, mut out)
+
+        // Sparse optionals bitmask (0 bytes on disk for unset fields!).
+        let mask: u16 = 0
+        if !n.tags.is_empty() { mask = mask | 1 }
+        if !n.triggers.is_empty() { mask = mask | 2 }
+        if n.claim_key is .Some(_) { mask = mask | 4 }
+        if n.temporal.valid_to is .Some(_) { mask = mask | 8 }
+        if n.temporal.tx_to is .Some(_) { mask = mask | 16 }
+        if n.source_loc is .Some(_) { mask = mask | 32 }
+        if n.project_scope is .Some(_) { mask = mask | 64 }
+        if n.immutable { mask = mask | 128 }
+        if n.bandit.trials > 0 { mask = mask | 256 }
+        out.push_u16_le(mask)
+
+        if !n.tags.is_empty() {
+            write_varint(n.tags.len(), mut out)
+            for t in n.tags { write_str_lp(t, mut out) }
+        }
+        if !n.triggers.is_empty() {
+            write_varint(n.triggers.len(), mut out)
+            for tr in n.triggers { write_str_lp(tr, mut out) }
+        }
+        if n.claim_key is .Some(ck) {
+            write_str_lp(ck.subject, mut out)
+            write_str_lp(ck.predicate, mut out)
+            write_str_lp(ck.scope, mut out)
+            write_str_lp(ck.value, mut out)
+        }
+        if n.temporal.valid_to is .Some(vt) { write_varint(vt.raw, mut out) }
+        if n.temporal.tx_to is .Some(tt) { write_varint(tt.raw, mut out) }
+        if n.source_loc is .Some(loc) { write_str_lp(loc, mut out) }
+        if n.project_scope is .Some(ps) { write_str_lp(ps, mut out) }
+        if n.bandit.trials > 0 {
+            write_varint(n.bandit.trials, mut out)
+            write_f64_le(n.bandit.alpha, mut out)
+            write_f64_le(n.bandit.beta, mut out)
+        }
+    }
+
+    // Section 2: Direct-typed hyperedges stream.
+    write_varint(store.edge_count(), mut out)
+    for e in store.edges {
+        out.push_byte(e.kind.tag_u8())
+        write_str_lp(e.label, mut out)
+        write_varint(e.participants.len(), mut out)
+        for p in e.participants {
+            write_varint(p.node.raw, mut out)
+            out.push_byte(role_to_u8(p.role))
+            write_f64_le(p.weight, mut out)
+        }
+        write_f64_le(e.base_weight, mut out)
+        write_f64_le(e.hebbian_weight, mut out)
+        write_f64_le(e.feedback_weight, mut out)
+        write_varint(e.temporal.valid_from.raw, mut out)
+        write_varint(e.temporal.tx_from.raw, mut out)
+    }
+
+    // Hardware-accelerated FIPS 180-4 SHA-256 integrity trailer!
+    let digest = sha256_bytes(out.view_of())
+    for i in 0..32u64 { out.push_byte(digest[i]) }
+
+    let info = BinarySnapshotInfo {
+        bytes: out.len(),
+        nodes_count: store.node_count(),
+        edges_count: store.edge_count(),
+        sha256_hex: sha256_hex_str(digest),
+    }
+    (out, info)
+}
+
+/// Decodes and SHA-256 verifies an `AWBN` v2 binary buffer directly into a `HypergraphStore`!
+pub fn decode_binary_snapshot(buf: [u8]) -> (agent_wiki.graph.HypergraphStore, BinarySnapshotInfo) fails { agent_wiki.WikiError } {
+    if buf.len() < 7 + 32 {
+        fail agent_wiki.WikiError.Parse("truncated .awbin snapshot")
+    }
+    let payload_end = buf.len() - 32
+    let expected = sha256_bytes(buf[0..payload_end])
+    for i in 0..32u64 {
+        if buf[payload_end + i] != expected[i] {
+            fail agent_wiki.WikiError.Parse(".awbin SHA-256 integrity verification failed (corrupted or tampered)")
+        }
+    }
+    if buf[0] != 'A' || buf[1] != 'W' || buf[2] != 'B' || buf[3] != 'N' {
+        fail agent_wiki.WikiError.Parse("invalid .awbin magic header")
+    }
+    let cur: u64 = 7
+    let payload = buf[0..payload_end]
+
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let n_nodes = read_varint(payload, mut cur)?
+    store.nodes.reserve(n_nodes)
+    store.incidence.reserve(n_nodes)
+
+    for _ in 0..n_nodes {
+        let _raw_id = read_varint(payload, mut cur)?
+        if cur + 3 > payload.len() { fail agent_wiki.WikiError.Parse("truncated node header") }
+        let kind = u8_to_kind(payload[cur])
+        let status = u8_to_status(payload[cur + 1])
+        let trust = u8_to_trust(payload[cur + 2])
+        cur += 3
+        let title = read_str_lp(payload, mut cur)?
+        let digest = read_str_lp(payload, mut cur)?
+        let full = read_str_lp(payload, mut cur)?
+        let vf = agent_wiki.model.Timestamp.new(read_varint(payload, mut cur)?)
+        let tf = agent_wiki.model.Timestamp.new(read_varint(payload, mut cur)?)
+        let b = read_f64_le(payload, mut cur)?
+        let d = read_f64_le(payload, mut cur)?
+        let u = read_f64_le(payload, mut cur)?
+        let a = read_f64_le(payload, mut cur)?
+        if cur + 2 > payload.len() { fail agent_wiki.WikiError.Parse("truncated mask") }
+        let mask: u16 = payload[cur].to_u16() | (payload[cur + 1].to_u16() << 8)
+        cur += 2
+
+        let tags: Vec<str> = []
+        if (mask & 1) != 0 {
+            let tn = read_varint(payload, mut cur)?
+            for _ in 0..tn { tags.push(read_str_lp(payload, mut cur)?) }
+        }
+        let triggers: Vec<str> = []
+        if (mask & 2) != 0 {
+            let trn = read_varint(payload, mut cur)?
+            for _ in 0..trn { triggers.push(read_str_lp(payload, mut cur)?) }
+        }
+        let claim: Option<agent_wiki.model.ClaimKey> = if (mask & 4) != 0 {
+            let s = read_str_lp(payload, mut cur)?
+            let p = read_str_lp(payload, mut cur)?
+            let sc = read_str_lp(payload, mut cur)?
+            let v = read_str_lp(payload, mut cur)?
+            .Some(agent_wiki.model.ClaimKey.new(s, p, sc, v))
+        } else { .None }
+        let valid_to: Option<agent_wiki.model.Timestamp> = if (mask & 8) != 0 {
+            .Some(agent_wiki.model.Timestamp.new(read_varint(payload, mut cur)?))
+        } else { .None }
+        let tx_to: Option<agent_wiki.model.Timestamp> = if (mask & 16) != 0 {
+            .Some(agent_wiki.model.Timestamp.new(read_varint(payload, mut cur)?))
+        } else { .None }
+        let src_loc: Option<str> = if (mask & 32) != 0 { .Some(read_str_lp(payload, mut cur)?) } else { .None }
+        let proj: Option<str> = if (mask & 64) != 0 { .Some(read_str_lp(payload, mut cur)?) } else { .None }
+        let imm = (mask & 128) != 0
+
+        let draft = agent_wiki.model.NodeDraft.new(kind, title, full, vf)
+            .with_digest(digest)
+            .with_tags(move tags)
+            .with_triggers(move triggers)
+            .with_trust(trust, 0.90)
+            .with_status(status)
+            .with_immutable(imm)
+        let draft2 = if claim is .Some(ck) { draft.with_claim(ck) } else { draft }
+        let draft3 = if src_loc is .Some(sl) { draft2.with_source_loc(sl) } else { draft2 }
+        let draft4 = if proj is .Some(pr) { draft3.with_project_scope(pr) } else { draft3 }
+        let nid = store.insert_raw_node(move draft4)
+
+        let has_bandit = (mask & 256) != 0
+        let bt: u64 = if has_bandit { read_varint(payload, mut cur)? } else { 0 }
+        let ba: f64 = if has_bandit { read_f64_le(payload, mut cur)? } else { 1.0 }
+        let bb: f64 = if has_bandit { read_f64_le(payload, mut cur)? } else { 1.0 }
+
+        let _ = store.with_node_mut_quiet(nid) { mut node =>
+            node.opinion = agent_wiki.model.Opinion.new(b, d, u, a)
+            node.temporal.tx_from = tf
+            node.temporal.valid_to = valid_to
+            node.temporal.tx_to = tx_to
+            if has_bandit {
+                node.bandit.trials = bt
+                node.bandit.alpha = ba
+                node.bandit.beta = bb
+            }
+        }
+    }
+
+    let n_edges = read_varint(payload, mut cur)?
+    store.edges.reserve(n_edges)
+    for _ in 0..n_edges {
+        if cur >= payload.len() { fail agent_wiki.WikiError.Parse("truncated edge kind") }
+        let ek = agent_wiki.model.EdgeKind.from_tag_u8(payload[cur]) ?? .WikiLink
+        cur += 1
+        let label = read_str_lp(payload, mut cur)?
+        let np = read_varint(payload, mut cur)?
+        let parts: Vec<agent_wiki.model.Participant> = Vec.with_capacity(np)
+        for _ in 0..np {
+            let pid = agent_wiki.model.NodeId.new(read_varint(payload, mut cur)?)
+            if cur >= payload.len() { fail agent_wiki.WikiError.Parse("truncated role") }
+            let role = u8_to_role(payload[cur])
+            cur += 1
+            let pw = read_f64_le(payload, mut cur)?
+            parts.push(agent_wiki.model.Participant.weighted(pid, role, pw))
+        }
+        let bw = read_f64_le(payload, mut cur)?
+        let hw = read_f64_le(payload, mut cur)?
+        let fw = read_f64_le(payload, mut cur)?
+        let vf = agent_wiki.model.Timestamp.new(read_varint(payload, mut cur)?)
+        let tf = agent_wiki.model.Timestamp.new(read_varint(payload, mut cur)?)
+        if (try store.add_hyperedge(ek, label, move parts, bw, agent_wiki.model.Opinion.default_observed(), agent_wiki.model.BiTemporal.new(vf, tf))) is .Ok(eid) {
+            let _ = store.with_edge_mut(eid) { mut e =>
+                e.hebbian_weight = hw
+                e.feedback_weight = fw
+            }
+        }
+    }
+
+    let info = BinarySnapshotInfo {
+        bytes: buf.len(),
+        nodes_count: store.node_count(),
+        edges_count: store.edge_count(),
+        sha256_hex: sha256_hex_str(expected),
+    }
+    (store, info)
+}
+
+/// Saves `store` atomically to `path` (`AWBN` v2 + SHA-256).
+pub fn save_binary_snapshot(
+    store: agent_wiki.graph.HypergraphStore,
+    path: str,
+) -> BinarySnapshotInfo needs { std.sys.Fs } fails { agent_wiki.WikiError } {
+    let (bytes, info) = encode_binary_snapshot(store)
+    std.sys.Fs.write_atomic(path, bytes.view_of()) catch {
+        e => fail agent_wiki.WikiError.Io(std.text.show(e))
+    }
+    info
+}
+
+/// Loads and SHA-256 verifies an `AWBN` v2 binary file from `path`.
+pub fn load_binary_snapshot(path: str) -> (agent_wiki.graph.HypergraphStore, BinarySnapshotInfo) needs { std.sys.Fs } fails { agent_wiki.WikiError } {
+    let raw = std.sys.Fs.read(path) catch {
+        e => fail agent_wiki.WikiError.Io(std.text.show(e))
+    }
+    decode_binary_snapshot(raw.view_of())?
+}
+
+test "awbin v2 roundtrip preserves hypergraph and rejects 1-byte tampering via sha256" {
+    let s = agent_wiki.graph.HypergraphStore.new()
+    let t0 = agent_wiki.model.Timestamp.new(100)
+    let a = s.insert_raw_node(agent_wiki.model.NodeDraft.new(.WikiPage, "WAL Spec", "Write-ahead log durability rules", t0).with_tags(["storage"]))
+    let b = s.insert_raw_node(agent_wiki.model.NodeDraft.new(.Skill, "WAL Repair", "Verify CRC frames", t0).with_trust(.VerifiedTest, 0.96))
+    let _ = s.add_directed_edge(.SkillAppliesTo, "applies", agent_wiki.model.Participant.new(a, .Context), agent_wiki.model.Participant.new(b, .Procedure), 1.2, t0)?
+
+    let (bytes, info) = encode_binary_snapshot(s)
+    assert info.nodes_count == 2 && info.edges_count == 1
+    let (s2, info2) = decode_binary_snapshot(bytes.view_of())?
+    assert s2.node_count() == 2 && s2.edge_count() == 1 && info2.sha256_hex == info.sha256_hex
+
+    // Flip 1 bit -> SHA-256 MUST reject!
+    let corrupt = std.bytes.Bytes.into_vec(move bytes)
+    corrupt[10] = corrupt[10] ^ 1
+    let res = try decode_binary_snapshot(corrupt.view_of())
+    assert res.is_err()
+}

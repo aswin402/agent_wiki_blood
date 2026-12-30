@@ -1,0 +1,486 @@
+namespace agent_wiki.evolve
+
+/// Configuration for an offline Dream consolidation cycle.
+@derive(Copy, Eq, Show)
+pub struct DreamConfig {
+    pub dedup_jaccard_threshold: f64
+    pub prune_min_trials: u64
+    pub prune_ucb_threshold: f64
+    pub min_community_size: u64
+    pub community_iterations: u64
+    pub miner: MinerConfig
+}
+
+pub fn DreamConfig.default_new() -> DreamConfig {
+    DreamConfig {
+        dedup_jaccard_threshold: 0.72,
+        prune_min_trials: 4,
+        prune_ucb_threshold: 0.36,
+        min_community_size: 4,
+        community_iterations: 8,
+        miner: MinerConfig.default_new(),
+    }
+}
+
+pub struct DreamReport {
+    pub duplicates_merged: u64
+    pub tokens_compacted: u64
+    pub archived_procedures: Vec<agent_wiki.model.NodeId>
+    pub communities_detected: u64
+    pub synthesized_wiki_pages: Vec<agent_wiki.model.NodeId>
+    pub induced_workflows: Vec<InducedWorkflow>
+    pub unresolved_conflicts: Vec<agent_wiki.graph.ConflictAlert>
+}
+
+struct DedupItem {
+    id: agent_wiki.model.NodeId
+    kind: agent_wiki.model.NodeKind
+    tokens: Vec<u64>
+    strength: f64
+    l2_tokens: u64
+}
+
+/// Runs a full offline Dream consolidation cycle on `store`.
+///
+/// Architectural upgrades over `agent_wiki_rs`:
+/// 1. Zero-String-allocation byte-streaming PPJoin deduplication (`for_each_token_bytes_with_buf`
+///    hashes directly to `u64` with ZERO `format!` or token `String` heap allocations!).
+/// 2. Flat CSR + dense array-swapping deterministic Label Propagation (ZERO `BTreeMap` clones
+///    per iteration, ZERO per-node `BTreeMap` allocations!).
+pub fn run_dream_cycle(
+    mut store: agent_wiki.graph.HypergraphStore,
+    now: agent_wiki.model.Timestamp,
+    cfg: DreamConfig,
+) -> DreamReport {
+    let (duplicates_merged, tokens_compacted) = merge_near_duplicates(mut store, now, cfg)
+    let archived_procedures = prune_broken_procedures(mut store, now, cfg)
+    let (communities_detected, synthesized_wiki_pages) = cluster_and_synthesize_wiki(mut store, now, cfg)
+    let induced_workflows = mine_workflows(mut store, now, cfg.miner)
+    let unresolved_conflicts = agent_wiki.graph.active_conflicts(store, now)
+
+    DreamReport {
+        duplicates_merged,
+        tokens_compacted,
+        archived_procedures,
+        communities_detected,
+        synthesized_wiki_pages,
+        induced_workflows,
+        unresolved_conflicts,
+    }
+}
+
+priv fn merge_near_duplicates(
+    mut store: agent_wiki.graph.HypergraphStore,
+    now: agent_wiki.model.Timestamp,
+    cfg: DreamConfig,
+) -> (u64, u64) {
+    let items: Vec<DedupItem> = []
+    let token_df: Map<u64, u64> = Map.new()
+    let tok_buf = std.bytes.Bytes.with_capacity(32)
+
+    for n in store.nodes {
+        if n.status != .Active || !n.temporal.is_valid_at(now) || !(n.kind is .Fact | .WikiPage) {
+            continue
+        }
+        let hashes: Vec<u64> = Vec.with_capacity(32)
+        agent_wiki.retrieval.for_each_token_bytes_with_buf(n.title, mut tok_buf) { bs =>
+            hashes.push(agent_wiki.retrieval.fnv1a_64_bytes(bs))
+        }
+        agent_wiki.retrieval.for_each_token_bytes_with_buf(n.content.full, mut tok_buf) { bs =>
+            hashes.push(agent_wiki.retrieval.fnv1a_64_bytes(bs))
+        }
+        hashes.sort()
+        // In-place dedup.
+        let write: u64 = 0
+        for read in 0..hashes.len() {
+            if write == 0 || hashes[write - 1] != hashes[read] {
+                hashes[write] = hashes[read]
+                write += 1
+            }
+        }
+        hashes.truncate(write)
+        for h in hashes {
+            let cur = token_df.lookup(h) ?? 0
+            token_df.insert(h, cur + 1)
+        }
+        items.push(DedupItem {
+            id: n.id,
+            kind: n.kind,
+            tokens: move hashes,
+            strength: n.opinion.epistemic_strength(),
+            l2_tokens: n.content.tokens_l2,
+        })
+    }
+
+    // Rare-token inverted prefix blocking (AllPairs / PPJoin principle).
+    let buckets: Map<u64, Vec<u64>> = Map.new()
+    let max_bucket: u64 = 64
+    let ranked: Vec<(u64, u64)> = Vec.with_capacity(64)
+    for idx in 0..items.len() {
+        let tlen = items[idx].tokens.len()
+        if tlen == 0 { continue }
+        ranked.clear()
+        for k in 0..tlen {
+            let h = items[idx].tokens[k]
+            ranked.push((token_df.lookup(h) ?? 1, h))
+        }
+        ranked.sort_by { a, b =>
+            if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater }
+            else if a.1 < b.1 { .Less } else if a.1 > b.1 { .Greater } else { .Equal }
+        }
+        let raw_pref = std.f64.ceil((1.0 - cfg.dedup_jaccard_threshold) * tlen.to_f64()).to_u64() + 1
+        let pref = if raw_pref < 2 { 2 } else if raw_pref > 6 { 6 } else { raw_pref }
+        if pref > ranked.len() { pref = ranked.len() }
+        for k in 0..pref {
+            let h = ranked[k].1
+            let can_add = if buckets.get_view(h) is .Some(b) { b.len() < max_bucket } else { true }
+            if can_add { buckets.push_entry(h, idx) }
+        }
+    }
+
+    let merged_away: Vec<bool> = Vec.filled(items.len(), false)
+    let merges: Vec<(agent_wiki.model.NodeId, agent_wiki.model.NodeId, u64)> = []
+    let checked_pairs: Set<u64> = Set.new()
+
+    let bkeys = buckets.keys_view()
+    for bk in 0..bkeys.len() {
+        let .Some(bucket) = buckets.get_view(bkeys[bk]) else { continue }
+        let blen = bucket.len()
+        if blen < 2 { continue }
+        for a_pos in 0..blen {
+            let i = bucket[a_pos]
+            if merged_away[i] { continue }
+            for b_pos in (a_pos + 1)..blen {
+                let j = bucket[b_pos]
+                if merged_away[j] || items[i].kind != items[j].kind { continue }
+                let lo = if i < j { i } else { j }
+                let hi = if i < j { j } else { i }
+                let pkey = (lo << 32) | hi
+                if !checked_pairs.insert(pkey) { continue }
+
+                let la = items[i].tokens.len()
+                let lb = items[j].tokens.len()
+                let min_l = if la <= lb { la } else { lb }
+                let max_l = if la >= lb { la } else { lb }
+                if max_l == 0 || (min_l.to_f64() / max_l.to_f64()) < cfg.dedup_jaccard_threshold {
+                    continue
+                }
+                if store.node_view(items[i].id) is .Some(na) && store.node_view(items[j].id) is .Some(nb) {
+                    if na.claim_key is .Some(ca) && nb.claim_key is .Some(cb) {
+                        if ca.conflicts_with(cb) { continue }
+                    }
+                }
+                let jac = sorted_hash_jaccard(items[i].tokens, items[j].tokens)
+                if jac >= cfg.dedup_jaccard_threshold {
+                    let keep_i = if items[i].strength >= items[j].strength { i } else { j }
+                    let drop_i = if items[i].strength >= items[j].strength { j } else { i }
+                    merged_away[drop_i] = true
+                    merges.push((items[keep_i].id, items[drop_i].id, items[drop_i].l2_tokens))
+                }
+            }
+        }
+    }
+
+    let tokens_compacted: u64 = 0
+    for m in merges {
+        let keep_id = m.0
+        let drop_id = m.1
+        let dropped_tokens = m.2
+        let .Some(dn) = store.node_view(drop_id) else { continue }
+        if dn.immutable { continue }
+        let drop_op = dn.opinion
+        let drop_tags = dn.tags.clone()
+        let drop_trust = dn.source_trust
+
+        let _ = store.with_node_mut(keep_id) { mut keeper =>
+            keeper.opinion = keeper.opinion.cumulative_fuse(drop_op)
+            keeper.actr.record_access(now)
+            if drop_trust.authority_rank() > keeper.source_trust.authority_rank() {
+                keeper.source_trust = drop_trust
+            }
+            for tag in drop_tags {
+                if !keeper.tags.contains(tag) { keeper.tags.push(tag.clone()) }
+            }
+            keeper.version += 1
+        }
+        let _ = store.with_node_mut(drop_id) { mut dropped =>
+            dropped.status = .Superseded
+            dropped.temporal.close_tx(now)
+        }
+        let _ = try store.add_hyperedge(
+            .Supersedes,
+            "dream_dedup:${drop_id.label()}->${keep_id.label()}",
+            [
+                agent_wiki.model.Participant.new(drop_id, .Older),
+                agent_wiki.model.Participant.new(keep_id, .Newer),
+            ],
+            1.0,
+            drop_op,
+            agent_wiki.model.BiTemporal.at(now),
+        )
+        tokens_compacted += dropped_tokens
+    }
+    (merges.len(), tokens_compacted)
+}
+
+priv fn sorted_hash_jaccard(a: Vec<u64>, b: Vec<u64>) -> f64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    let inter: u64 = 0
+    let na = a.len()
+    let nb = b.len()
+    while i < na && j < nb {
+        if a[i] < b[j] { i += 1 }
+        else if a[i] > b[j] { j += 1 }
+        else { inter += 1; i += 1; j += 1 }
+    }
+    let uni = na + nb - inter
+    if uni == 0 { 0.0 } else { inter.to_f64() / uni.to_f64() }
+}
+
+priv fn prune_broken_procedures(
+    mut store: agent_wiki.graph.HypergraphStore,
+    now: agent_wiki.model.Timestamp,
+    cfg: DreamConfig,
+) -> Vec<agent_wiki.model.NodeId> {
+    let to_archive: Vec<agent_wiki.model.NodeId> = []
+    for n in store.nodes {
+        if n.kind.is_procedural()
+            && n.status == .Active
+            && !n.immutable
+            && n.bandit.trials >= cfg.prune_min_trials
+            && n.bandit.upper_confidence_bound([], 1.5) < cfg.prune_ucb_threshold
+        {
+            to_archive.push(n.id)
+        }
+    }
+    for nid in to_archive {
+        let _ = store.with_node_mut(nid) { mut node =>
+            node.status = .Archived
+            node.temporal.close_valid(now)
+        }
+    }
+    to_archive
+}
+
+/// Dense flat-CSR deterministic Label Propagation (ZERO per-iteration BTreeMap clones!).
+priv fn cluster_and_synthesize_wiki(
+    mut store: agent_wiki.graph.HypergraphStore,
+    now: agent_wiki.model.Timestamp,
+    cfg: DreamConfig,
+) -> (u64, Vec<agent_wiki.model.NodeId>) {
+    let n = store.node_count()
+    if n == 0 { return (0, []) }
+
+    let is_active: Vec<bool> = Vec.filled(n, false)
+    let active_slots: Vec<u64> = Vec.with_capacity(n)
+    let labels: Vec<u64> = Vec.filled(n, 0)
+    let prev_labels: Vec<u64> = Vec.filled(n, 0)
+
+    for i in 0..n {
+        let node = store.nodes[i]
+        if node.status == .Active && node.kind != .Episode && node.temporal.is_valid_at(now) {
+            is_active[i] = true
+            active_slots.push(i)
+            labels[i] = node.id.raw
+            prev_labels[i] = node.id.raw
+        }
+    }
+    if active_slots.is_empty() { return (0, []) }
+
+    // Pass 1: count CSR neighbor degrees.
+    let deg: Vec<u64> = Vec.filled(n, 0)
+    let valid_edges: Vec<u64> = Vec.with_capacity(store.edges.len())
+    let edge_weights: Vec<f64> = Vec.with_capacity(store.edges.len())
+    let tmp_m: Vec<u64> = Vec.with_capacity(8)
+
+    for ei in 0..store.edges.len() {
+        let e = store.edges[ei]
+        if !e.temporal.is_valid_at(now) || (e.kind is .Contradicts | .SkillFailsUnder | .Community) {
+            continue
+        }
+        tmp_m.clear()
+        for p in e.participants {
+            if store.has_node(p.node) {
+                let sl = p.node.slot()
+                if is_active[sl] { tmp_m.push(sl) }
+            }
+        }
+        let mlen = tmp_m.len()
+        if mlen < 2 { continue }
+        valid_edges.push(ei)
+        edge_weights.push(e.effective_weight() / mlen.to_f64())
+        for u in tmp_m { deg[u] += mlen - 1 }
+    }
+
+    // Pass 2: build flat CSR `(adj_off, adj_nb, adj_w)`.
+    let adj_off: Vec<u64> = Vec.with_capacity(n + 1)
+    let total_e: u64 = 0
+    for u in 0..n {
+        adj_off.push(total_e)
+        total_e += deg[u]
+    }
+    adj_off.push(total_e)
+    let adj_nb: Vec<u32> = Vec.filled(total_e, 0)
+    let adj_w: Vec<f64> = Vec.filled(total_e, 0.0)
+    let cursor: Vec<u64> = Vec.with_capacity(n)
+    for u in 0..n { cursor.push(adj_off[u]) }
+
+    for vi in 0..valid_edges.len() {
+        let e = store.edges[valid_edges[vi]]
+        let w = edge_weights[vi]
+        tmp_m.clear()
+        for p in e.participants {
+            if store.has_node(p.node) {
+                let sl = p.node.slot()
+                if is_active[sl] { tmp_m.push(sl) }
+            }
+        }
+        let mlen = tmp_m.len()
+        for a in 0..mlen {
+            let u = tmp_m[a]
+            for b in 0..mlen {
+                if a != b {
+                    let pos = cursor[u]
+                    adj_nb[pos] = tmp_m[b].to_u32()
+                    adj_w[pos] = w
+                    cursor[u] = pos + 1
+                }
+            }
+        }
+    }
+
+    // Deterministic Label Propagation with ZERO allocations per node!
+    let l_ids: Vec<u64> = Vec.with_capacity(16)
+    let l_ws: Vec<f64> = Vec.with_capacity(16)
+    for _ in 0..cfg.community_iterations {
+        let changed = false
+        for u in active_slots { prev_labels[u] = labels[u] }
+        for u in active_slots {
+            let s = adj_off[u]
+            let e = adj_off[u + 1]
+            if s == e { continue }
+            l_ids.clear()
+            l_ws.clear()
+            for ai in s..e {
+                let nb = adj_nb[ai].to_u64()
+                let lbl = prev_labels[nb]
+                let w = adj_w[ai]
+                let found = false
+                for k in 0..l_ids.len() {
+                    if l_ids[k] == lbl {
+                        l_ws[k] += w
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    l_ids.push(lbl)
+                    l_ws.push(w)
+                }
+            }
+            if !l_ids.is_empty() {
+                let best_lbl = l_ids[0]
+                let best_w = l_ws[0]
+                for k in 1..l_ids.len() {
+                    if l_ws[k] > best_w || (l_ws[k] == best_w && l_ids[k] < best_lbl) {
+                        best_w = l_ws[k]
+                        best_lbl = l_ids[k]
+                    }
+                }
+                if best_lbl != prev_labels[u] {
+                    labels[u] = best_lbl
+                    changed = true
+                }
+            }
+        }
+        if !changed { break }
+    }
+
+    // Group communities and persist community_id.
+    let comm_map: Map<u64, Vec<agent_wiki.model.NodeId>> = Map.new()
+    for u in active_slots {
+        let cid = labels[u]
+        let nid = agent_wiki.model.NodeId.new(u + 1)
+        comm_map.push_entry(cid, nid)
+        let _ = store.with_node_mut_quiet(nid) { mut node => node.community_id = .Some(cid) }
+    }
+
+    let cids: Vec<u64> = []
+    let ckeys = comm_map.keys_view()
+    for i in 0..ckeys.len() { cids.push(ckeys[i]) }
+    cids.sort()
+
+    let synthesized: Vec<agent_wiki.model.NodeId> = []
+    for cid in cids {
+        let .Some(members) = comm_map.get_view(cid) else { continue }
+        if members.len() < cfg.min_community_size { continue }
+
+        let has_wiki_hub = false
+        for i in 0..members.len() {
+            if store.node_view(members[i]) is .Some(n) {
+                if n.kind == .WikiPage && n.status == .Active { has_wiki_hub = true; break }
+            }
+        }
+        if has_wiki_hub { continue }
+
+        let tag_freq: Map<str, u64> = Map.new()
+        let bullets = std.text.Builder.with_capacity(512)
+        let blim = if members.len() > 10 { 10 } else { members.len() }
+        for i in 0..blim {
+            if store.node_view(members[i]) is .Some(node) {
+                for t in node.tags {
+                    let cur = tag_freq.lookup(t) ?? 0
+                    tag_freq.insert(t.clone(), cur + 1)
+                }
+                bullets.push_str("- [${node.kind.as_str()}] ${node.title}: ${node.content.digest}\n")
+            }
+        }
+        let tf_pairs: Vec<(str, u64)> = []
+        let tks = tag_freq.keys_view()
+        let tvs = tag_freq.values_view()
+        for i in 0..tks.len() { tf_pairs.push((tks[i].clone(), tvs[i])) }
+        tf_pairs.sort_by { a, b =>
+            if b.1 > a.1 { .Greater } else if b.1 < a.1 { .Less }
+            else if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+        let tags: Vec<str> = []
+        let tlim = if tf_pairs.len() > 5 { 5 } else { tf_pairs.len() }
+        for i in 0..tlim { tags.push(tf_pairs[i].0.clone()) }
+        let topic_name = if tags.is_empty() {
+            "Cluster $cid"
+        } else if tags.len() >= 2 {
+            "${tags[0]} / ${tags[1]}"
+        } else {
+            tags[0].clone()
+        }
+        let title = "Wiki Index: $topic_name"
+        let digest = "Synthesized knowledge cluster (${members.len()} nodes) covering ${std.text.join(tags, ", ")}"
+        let body = "# $title\n\n${bullets.finish()}"
+
+        let hub_id = store.insert_raw_node(
+            agent_wiki.model.NodeDraft.new(.WikiPage, title, body, now)
+                .with_digest(digest)
+                .with_tags(move tags)
+                .with_trust(.CuratedWiki, 0.85),
+        )
+        let _ = store.with_node_mut_quiet(hub_id) { mut h => h.community_id = .Some(cid) }
+
+        let parts: Vec<agent_wiki.model.Participant> = [agent_wiki.model.Participant.new(hub_id, .Subject)]
+        let mlim = if members.len() > 12 { 12 } else { members.len() }
+        for i in 0..mlim {
+            parts.push(agent_wiki.model.Participant.new(members[i], .Member))
+        }
+        let _ = try store.add_hyperedge(
+            .Community,
+            "community:$cid",
+            move parts,
+            0.80,
+            agent_wiki.model.Opinion.from_source(.CuratedWiki, 0.85),
+            agent_wiki.model.BiTemporal.at(now),
+        )
+        synthesized.push(hub_id)
+    }
+
+    (comm_map.len(), synthesized)
+}

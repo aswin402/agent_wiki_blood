@@ -1,0 +1,149 @@
+namespace agent_wiki.ingest
+
+/// Pure-Blood Howard Hinnant civil calendar date for write-time relative-date anchoring.
+@derive(Copy, Eq, Ord, Show)
+pub struct CivilDate {
+    pub year: i32
+    pub month: u8
+    pub day: u8
+}
+
+/// Converts civil `(year, month, day)` to days since Unix epoch (1970-01-01).
+pub fn days_from_civil(y_in: i32, m: u8, d: u8) -> i64 {
+    let y: i64 = y_in.to_i64() - (if m <= 2 { 1 } else { 0 })
+    let era: i64 = if y >= 0 { y } else { y - 399 } / 400
+    let yoe: i64 = y - era * 400
+    let m64: i64 = m.to_i64()
+    let doy: i64 = (153 * (m64 + (if m > 2 { -3 } else { 9 })) + 2) / 5 + d.to_i64() - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Converts days since Unix epoch back to civil `(year, month, day)`.
+pub fn civil_from_days(z_in: i64) -> CivilDate {
+    let z = z_in + 719468
+    let era: i64 = if z >= 0 { z } else { z - 146096 } / 146097
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = mp + (if mp < 10 { 3 } else { -9 })
+    let yr: i64 = y + (if m <= 2 { 1 } else { 0 })
+    CivilDate { year: yr.to_i32(), month: m.to_u8(), day: d.to_u8() }
+}
+
+pub fn CivilDate.add_days(d: CivilDate, delta: i64) -> CivilDate {
+    civil_from_days(days_from_civil(d.year, d.month, d.day) + delta)
+}
+
+pub fn CivilDate.format_human(d: CivilDate) -> str {
+    let mname = match d.month {
+        1 => "January"
+        2 => "February"
+        3 => "March"
+        4 => "April"
+        5 => "May"
+        6 => "June"
+        7 => "July"
+        8 => "August"
+        9 => "September"
+        10 => "October"
+        11 => "November"
+        _ => "December"
+    }
+    "${d.day} $mname ${d.year}"
+}
+
+priv fn parse_month_name(s: str) -> Option<u8> {
+    let l = std.text.ascii_lower_str(s.trim())
+    if l == "jan" || l == "january" { return .Some(1) }
+    if l == "feb" || l == "february" { return .Some(2) }
+    if l == "mar" || l == "march" { return .Some(3) }
+    if l == "apr" || l == "april" { return .Some(4) }
+    if l == "may" { return .Some(5) }
+    if l == "jun" || l == "june" { return .Some(6) }
+    if l == "jul" || l == "july" { return .Some(7) }
+    if l == "aug" || l == "august" { return .Some(8) }
+    if l == "sep" || l == "sept" || l == "september" { return .Some(9) }
+    if l == "oct" || l == "october" { return .Some(10) }
+    if l == "nov" || l == "november" { return .Some(11) }
+    if l == "dec" || l == "december" { return .Some(12) }
+    .None
+}
+
+/// Parses an inline bracketed session date like `[8 May, 2023]` or `[2023-05-08]`.
+pub fn extract_bracket_date(text: str) -> Option<CivilDate> {
+    let .Ok(open) = try text.find("[") else { return .None }
+    let .Ok(close) = try text.find_from("]", open + 1) else { return .None }
+    let inner_v: view str = text[(open + 1)..close]
+    let inner = std.text.Builder.from_str(inner_v).finish().trim()
+    // ISO YYYY-MM-DD
+    if inner.len() == 10 && inner.byte(4) == '-' && inner.byte(7) == '-' {
+        let yv: view str = inner[0..4]
+        let mv: view str = inner[5..7]
+        let dv: view str = inner[8..10]
+        let yo: Option<i64> = try std.num.parse_i64(yv)
+        let mo: Option<u64> = try std.num.parse_u64(mv)
+        let d_o: Option<u64> = try std.num.parse_u64(dv)
+        if yo is .Some(y) && mo is .Some(m) && d_o is .Some(d) {
+            if m >= 1 && m <= 12 && d >= 1 && d <= 31 {
+                return .Some(CivilDate { year: y.to_i32(), month: m.to_u8(), day: d.to_u8() })
+            }
+        }
+    }
+    // `8 May, 2023` or `May 8, 2023`
+    let clean = inner.replace(",", " ")
+    let parts = clean.split(" ")
+    let toks: Vec<str> = []
+    for p in parts {
+        let t = p.trim()
+        if !t.is_empty() { toks.push(move t) }
+    }
+    if toks.len() >= 3 {
+        let d0: Option<u64> = try std.num.parse_u64(toks[0])
+        let y2: Option<i64> = try std.num.parse_i64(toks[2])
+        if d0 is .Some(d) && parse_month_name(toks[1]) is .Some(m) && y2 is .Some(y) {
+            return .Some(CivilDate { year: y.to_i32(), month: m, day: d.to_u8() })
+        }
+        let d1: Option<u64> = try std.num.parse_u64(toks[1])
+        if parse_month_name(toks[0]) is .Some(m) && d1 is .Some(d) && y2 is .Some(y) {
+            return .Some(CivilDate { year: y.to_i32(), month: m, day: d.to_u8() })
+        }
+    }
+    .None
+}
+
+/// Resolves relative temporal expressions (`yesterday`, `tomorrow`, `last week`, `two weeks ago`)
+/// against an inline bracketed session date anchor.
+pub fn format_temporal_anchor_suffix(text: str) -> Option<str> {
+    let .Some(anchor) = extract_bracket_date(text) else { return .None }
+    let low = std.text.ascii_lower_str(text)
+    let resolved: Vec<str> = []
+    if low.contains("yesterday") {
+        resolved.push("yesterday = ${anchor.add_days(-1).format_human()}")
+    }
+    if low.contains("tomorrow") {
+        resolved.push("tomorrow = ${anchor.add_days(1).format_human()}")
+    }
+    if low.contains("last week") {
+        resolved.push("last week = ${anchor.add_days(-7).format_human()}")
+    }
+    if low.contains("two weeks ago") || low.contains("2 weeks ago") {
+        resolved.push("two weeks ago = ${anchor.add_days(-14).format_human()}")
+    }
+    if low.contains("last month") {
+        resolved.push("last month = ${anchor.add_days(-30).format_human()}")
+    }
+    if resolved.is_empty() { return .None }
+    .Some(" [resolved dates: ${std.text.join(resolved, "; ")}]")
+}
+
+test "civil calendar handles leap year and relative temporal anchor" {
+    let d = CivilDate { year: 2024, month: 3, day: 1 }
+    let prev = d.add_days(-1)
+    assert prev.year == 2024 && prev.month == 2 && prev.day == 29
+    let suf = format_temporal_anchor_suffix("[8 May, 2023] I visited the museum yesterday.")
+    assert suf is .Some(s) && s.contains("7 May 2023")
+}

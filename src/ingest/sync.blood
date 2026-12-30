@@ -1,0 +1,312 @@
+namespace agent_wiki.ingest
+
+const MAX_INDEXABLE_BYTES: u64 = 262144
+
+/// Persistent manifest mapping relative file paths to `(content_hash, NodeId)` for incremental sync.
+pub struct SyncManifest {
+    pub entries: Map<str, (u64, agent_wiki.model.NodeId)>
+}
+
+pub fn SyncManifest.new() -> SyncManifest {
+    SyncManifest { entries: Map.new() }
+}
+
+@derive(Copy, Eq, Show)
+pub struct SyncReport {
+    pub files_scanned: u64
+    pub files_synced: u64
+    pub code_files_synced: u64
+    pub symbols_extracted: u64
+    pub files_skipped: u64
+    pub claims_extracted: u64
+    pub edges_wired: u64
+    pub unresolved_links_recorded: u64
+}
+
+priv fn is_ignored_dir(name: str) -> bool {
+    name == ".git" || name == "target" || name == "node_modules" || name == ".agent_wiki"
+        || name == "dist" || name == "build" || name == ".next" || name == ".venv"
+        || name == "__pycache__" || name == "wiki_export"
+}
+
+priv fn collect_repo_files(
+    root: str,
+    rel_prefix: str,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if rel_prefix.is_empty() { root.clone() } else { "$root/$rel_prefix" }
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "$rel_prefix/${e.name}" }
+        match e.kind {
+            .Dir => {
+                if !is_ignored_dir(e.name) {
+                    collect_repo_files(root, rel, mut out)?
+                }
+            }
+            .File => {
+                let low = std.text.ascii_lower_str(e.name)
+                if low.ends_with(".md") || low.ends_with(".markdown") || is_supported_code_file(rel) {
+                    out.push(move rel)
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+/// Incrementally ingests Markdown (`AGENTS.md`, `SKILL.md`, `wiki/`, `workflows/`) and polyglot
+/// source code into `store`, reusing a single `Bytes` read buffer, preserving bandit posteriors on
+/// re-sync, and wiring cross-file `WikiLink`, `SkillRequires`, `CodeDefines`, and `CodeImports`.
+pub fn sync_directory(
+    mut store: agent_wiki.graph.HypergraphStore,
+    mut manifest: SyncManifest,
+    root: str,
+    now: agent_wiki.model.Timestamp,
+) -> SyncReport needs { std.sys.Fs } fails { agent_wiki.WikiError } {
+    let files: Vec<str> = []
+    collect_repo_files(root, "", mut files) catch {
+        e => fail agent_wiki.WikiError.Io(std.text.show(e))
+    }
+    files.sort()
+
+    let title_or_path_index: Map<str, agent_wiki.model.NodeId> = Map.new()
+    for n in store.nodes {
+        if n.status == .Active {
+            title_or_path_index.insert(std.text.ascii_lower_str(n.title), n.id)
+        }
+    }
+    let mkeys = manifest.entries.keys_view()
+    for i in 0..mkeys.len() {
+        let rel = mkeys[i]
+        if manifest.entries.lookup(rel) is .Some((_, nid)) {
+            if store.node_view(nid) is .Some(n) {
+                if n.status == .Active { register_path_keys(mut title_or_path_index, rel, nid) }
+            }
+        }
+    }
+
+    let pending_links: Vec<(agent_wiki.model.NodeId, agent_wiki.model.EdgeKind, Vec<str>)> = []
+    let files_synced: u64 = 0
+    let code_files_synced: u64 = 0
+    let symbols_extracted: u64 = 0
+    let files_skipped: u64 = 0
+    let claims_extracted: u64 = 0
+    let edges_wired: u64 = 0
+    let unresolved_links_recorded: u64 = 0
+
+    // Single reusable file read buffer (ZERO per-file buffer allocs during directory walk!).
+    let read_buf = std.bytes.Bytes.with_capacity(8192)
+
+    for rel in files {
+        let full_path = "$root/$rel"
+        read_buf.clear()
+        let read_res = try std.sys.Fs.read_into(full_path, mut read_buf)
+        if read_res.is_err() || read_buf.len() > MAX_INDEXABLE_BYTES { continue }
+
+        let hash = agent_wiki.retrieval.fnv1a_64_bytes(read_buf.view_of())
+        if manifest.entries.lookup(rel) is .Some((prev_h, prev_id)) {
+            if prev_h == hash && store.has_node(prev_id) {
+                files_skipped += 1
+                continue
+            }
+        }
+
+        let .Ok(raw) = try std.text.from_utf8_slice(read_buf.view_of()) else { continue }
+        let low = std.text.ascii_lower_str(rel)
+
+        if low.ends_with(".md") || low.ends_with(".markdown") {
+            let doc = parse_markdown_doc(rel, raw)
+            let node_id = upsert_markdown_node(mut store, mut manifest, rel, hash, doc, now)
+            register_path_keys(mut title_or_path_index, rel, node_id)
+            title_or_path_index.insert(std.text.ascii_lower_str(store.nodes[node_id.slot()].title), node_id)
+            files_synced += 1
+
+            // Retain inline structured claims via AGM belief revision!
+            for ic in doc.inline_claims {
+                let claim = ic.1.clone()
+                let c_draft = agent_wiki.model.NodeDraft.new(
+                    .Fact,
+                    "${doc.title}: ${claim.predicate}",
+                    ic.0.clone(),
+                    now,
+                )
+                    .with_digest("${claim.subject} ${claim.predicate} = ${claim.value}")
+                    .with_tags([claim.predicate.clone()])
+                    .with_trust(doc.trust, 0.94)
+                    .with_claim(claim)
+                if (try agent_wiki.graph.retain_node(mut store, move c_draft)) is .Ok(out) {
+                    claims_extracted += 1
+                    let _ = try store.add_hyperedge(
+                        .Evidence,
+                        "defined_in",
+                        [
+                            agent_wiki.model.Participant.new(node_id, .Source),
+                            agent_wiki.model.Participant.new(out.node_id, .Object),
+                        ],
+                        1.0,
+                        agent_wiki.model.Opinion.from_source(doc.trust, 0.92),
+                        agent_wiki.model.BiTemporal.at(now),
+                    )
+                    edges_wired += 1
+                }
+            }
+            if !doc.links.is_empty() {
+                pending_links.push((node_id, .WikiLink, doc.links.clone()))
+            }
+            if !doc.prereqs.is_empty() {
+                pending_links.push((node_id, .SkillRequires, doc.prereqs.clone()))
+            }
+        } else if is_supported_code_file(rel) {
+            let parsed = parse_code_file(rel, raw)
+            let mod_title = "Module ${parsed.module_name}"
+            let mod_id = store.insert_raw_node(
+                agent_wiki.model.NodeDraft.new(.Entity, mod_title.clone(), if parsed.module_doc.is_empty() { raw.clone() } else { parsed.module_doc.clone() }, now)
+                    .with_tags(["code", parsed.language.clone()])
+                    .with_source_loc("$rel:1")
+                    .with_trust(.HumanSpec, 0.92),
+            )
+            let _ = store.with_node_mut_quiet(mod_id) { mut n => n.complexity = parsed.complexity }
+            manifest.entries.insert(rel.clone(), (hash, mod_id))
+            register_path_keys(mut title_or_path_index, rel, mod_id)
+            title_or_path_index.insert(std.text.ascii_lower_str(mod_title), mod_id)
+            title_or_path_index.insert(std.text.ascii_lower_str(parsed.module_name), mod_id)
+            files_synced += 1
+            code_files_synced += 1
+
+            for sym in parsed.symbols {
+                let sym_body = if sym.doc_comment.is_empty() { sym.signature.clone() } else { "${sym.doc_comment}\n${sym.signature}" }
+                let sid = store.insert_raw_node(
+                    agent_wiki.model.NodeDraft.new(.Entity, sym.name.clone(), sym_body, now)
+                        .with_tags(["code", parsed.language.clone(), sym.kind_label.clone()])
+                        .with_source_loc("$rel:${sym.line}")
+                        .with_trust(.HumanSpec, 0.94),
+                )
+                title_or_path_index.insert(std.text.ascii_lower_str(sym.name), sid)
+                let _ = try store.add_hyperedge(
+                    .CodeDefines,
+                    "defines",
+                    [
+                        agent_wiki.model.Participant.new(mod_id, .Subject),
+                        agent_wiki.model.Participant.new(sid, .Object),
+                    ],
+                    1.15,
+                    agent_wiki.model.Opinion.from_source(.HumanSpec, 0.94),
+                    agent_wiki.model.BiTemporal.at(now),
+                )
+                symbols_extracted += 1
+                edges_wired += 1
+            }
+            if !parsed.imports.is_empty() {
+                pending_links.push((mod_id, .CodeImports, parsed.imports.clone()))
+            }
+        }
+    }
+
+    // Pass 2: Resolve all cross-file `WikiLink`, `SkillRequires`, and `CodeImports`.
+    for pl in pending_links {
+        let src_id = pl.0
+        let ekind = pl.1
+        for raw_tgt in pl.2 {
+            let key = std.text.ascii_lower_str(raw_tgt.trim())
+            let target_opt = title_or_path_index.lookup(key)
+            if target_opt is .Some(tgt_id) {
+                if tgt_id != src_id {
+                    let parts: Vec<agent_wiki.model.Participant> = if ekind == .SkillRequires {
+                        [
+                            agent_wiki.model.Participant.new(src_id, .Procedure),
+                            agent_wiki.model.Participant.new(tgt_id, .Precondition),
+                        ]
+                    } else {
+                        [
+                            agent_wiki.model.Participant.new(src_id, .Subject),
+                            agent_wiki.model.Participant.new(tgt_id, .Object),
+                        ]
+                    }
+                    let _ = try store.add_hyperedge(
+                        ekind,
+                        ekind.as_str(),
+                        move parts,
+                        1.20,
+                        agent_wiki.model.Opinion.default_observed(),
+                        agent_wiki.model.BiTemporal.at(now),
+                    )
+                    edges_wired += 1
+                }
+            } else {
+                store.record_unresolved_link(src_id, raw_tgt)
+                unresolved_links_recorded += 1
+            }
+        }
+    }
+
+    SyncReport {
+        files_scanned: files.len(),
+        files_synced,
+        code_files_synced,
+        symbols_extracted,
+        files_skipped,
+        claims_extracted,
+        edges_wired,
+        unresolved_links_recorded,
+    }
+}
+
+priv fn upsert_markdown_node(
+    mut store: agent_wiki.graph.HypergraphStore,
+    mut manifest: SyncManifest,
+    rel_path: str,
+    hash: u64,
+    doc: ParsedDoc,
+    now: agent_wiki.model.Timestamp,
+) -> agent_wiki.model.NodeId {
+    // If file was previously synced, update IN PLACE preserving learned BanditStats & ACT-R trace!
+    if manifest.entries.lookup(rel_path) is .Some((_, prev_id)) {
+        if store.has_node(prev_id) {
+            let clean_tags: Vec<str> = []
+            for t in doc.tags {
+                let c = std.text.ascii_lower_str(t.trim())
+                if !c.is_empty() { clean_tags.push(move c) }
+            }
+            let content = agent_wiki.model.TierContent.new(doc.kind, doc.title, clean_tags, doc.digest, doc.body)
+            let _ = store.with_node_mut(prev_id) { mut n =>
+                n.title = doc.title.clone()
+                n.tags = clean_tags.clone()
+                n.triggers = doc.triggers.clone()
+                n.workflow_steps = doc.steps.clone()
+                n.content = content.clone()
+                n.source_trust = doc.trust
+                n.resource_uri = doc.resource_uri.clone()
+                n.okf_type = doc.okf_type.clone()
+                n.version += 1
+            }
+            manifest.entries.insert(rel_path.clone(), (hash, prev_id))
+            return prev_id
+        }
+    }
+
+    let draft = agent_wiki.model.NodeDraft.new(doc.kind, doc.title.clone(), doc.body.clone(), now)
+        .with_digest(doc.digest.clone())
+        .with_tags(doc.tags.clone())
+        .with_triggers(doc.triggers.clone())
+        .with_workflow_steps(doc.steps.clone())
+        .with_source_loc("$rel_path:1")
+        .with_trust(doc.trust, 0.92)
+    let id = store.insert_raw_node(move draft)
+    manifest.entries.insert(rel_path.clone(), (hash, id))
+    id
+}
+
+priv fn register_path_keys(mut index: Map<str, agent_wiki.model.NodeId>, rel: str, id: agent_wiki.model.NodeId) {
+    let low = std.text.ascii_lower_str(rel)
+    index.insert(low.clone(), id)
+    let parts = low.split("/")
+    if !parts.is_empty() {
+        let leaf = parts[parts.len() - 1]
+        index.insert(leaf.clone(), id)
+        if (try leaf.find(".")) is .Ok(dot) {
+            let v: view str = leaf[0..dot]
+            index.insert(std.text.Builder.from_str(v).finish(), id)
+        }
+    }
+}

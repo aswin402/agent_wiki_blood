@@ -1,0 +1,274 @@
+namespace agent_wiki.evolve
+
+/// Input describing a completed agent task episode for closed-loop learning.
+pub struct EpisodeFeedback {
+    pub timestamp: agent_wiki.model.Timestamp
+    pub query: str
+    pub context_tags: Vec<str>
+    pub retrieved_nodes: Vec<agent_wiki.model.NodeId>
+    pub useful_nodes: Vec<agent_wiki.model.NodeId>
+    pub action_sequence: Vec<str>
+    pub invoked_procedures: Vec<agent_wiki.model.NodeId>
+    pub outcome: agent_wiki.graph.EpisodeOutcome
+    pub efficiency: f64
+    pub error_note: Option<str>
+    pub failure_context_nodes: Vec<agent_wiki.model.NodeId>
+}
+
+@derive(Copy, Eq, Show)
+pub struct FeedbackSummary {
+    pub episode_id: agent_wiki.model.EpisodeId
+    pub procedures_updated: u64
+    pub nodes_reinforced: u64
+    pub edges_adjusted: u64
+    pub feedback_edges_updated: u64
+    pub pitfall_node: Option<agent_wiki.model.NodeId>
+}
+
+@derive(Copy, Eq, Show)
+pub struct EdgeFeedbackReport {
+    pub reinforced: u64
+    pub attenuated: u64
+}
+
+/// Applies `Cognee`-style dynamic retrieval `feedback_weight` updates across traversed hyperedges.
+pub fn apply_edge_feedback_weights(
+    mut store: agent_wiki.graph.HypergraphStore,
+    useful_nodes: Vec<agent_wiki.model.NodeId>,
+    retrieved_nodes: Vec<agent_wiki.model.NodeId>,
+    outcome: agent_wiki.graph.EpisodeOutcome,
+    learning_rate: f64,
+) -> EdgeFeedbackReport {
+    let lr = std.f64.clamp(learning_rate, 0.05, 0.80)
+    let useful: Set<agent_wiki.model.NodeId> = Set.new()
+    for nid in useful_nodes { let _ = useful.insert(nid) }
+    let retrieved: Set<agent_wiki.model.NodeId> = Set.new()
+    for nid in retrieved_nodes { let _ = retrieved.insert(nid) }
+
+    let cand_edges: Set<agent_wiki.model.EdgeId> = Set.new()
+    let u_items = useful.items_view()
+    for i in 0..u_items.len() {
+        if store.incident_edges_view(u_items[i]) is .Some(inc) {
+            for k in 0..inc.len() { let _ = cand_edges.insert(inc[k]) }
+        }
+    }
+    let r_items = retrieved.items_view()
+    for i in 0..r_items.len() {
+        if store.incident_edges_view(r_items[i]) is .Some(inc) {
+            for k in 0..inc.len() { let _ = cand_edges.insert(inc[k]) }
+        }
+    }
+
+    let edge_list: Vec<agent_wiki.model.EdgeId> = []
+    let ce_items = cand_edges.items_view()
+    for i in 0..ce_items.len() { edge_list.push(ce_items[i]) }
+    edge_list.sort()
+
+    let reinforced: u64 = 0
+    let attenuated: u64 = 0
+
+    for eid in edge_list {
+        let .Some(e) = store.edge_view(eid) else { continue }
+        if (e.kind is .BelongsToSet | .SkillAppliesTo | .SkillRequires | .WorkflowStep | .SkillFailsUnder)
+            || (e.temporal.valid_to is .Some(_))
+        {
+            continue
+        }
+        let u_cnt: u64 = 0
+        let d_cnt: u64 = 0
+        let r_cnt: u64 = 0
+        for p in e.participants {
+            let in_u = useful.contains(p.node)
+            let in_r = retrieved.contains(p.node)
+            if in_u { u_cnt += 1 }
+            if in_r { r_cnt += 1 }
+            if in_r && !in_u { d_cnt += 1 }
+        }
+        let mult_opt: Option<f64> = match outcome {
+            .Success => {
+                if u_cnt >= 2 { .Some(std.f64.min(1.0 + lr, 1.65)) }
+                else if d_cnt >= 1 && (u_cnt >= 1 || r_cnt >= 2) { .Some(std.f64.max(1.0 - 0.75 * lr, 0.55)) }
+                else { .None }
+            }
+            .Partial => {
+                if u_cnt >= 2 { .Some(std.f64.min(1.0 + 0.35 * lr, 1.30)) }
+                else if d_cnt >= 1 && r_cnt >= 2 { .Some(std.f64.max(1.0 - 0.45 * lr, 0.70)) }
+                else { .None }
+            }
+            .Failure => {
+                if r_cnt >= 2 || u_cnt >= 2 || d_cnt >= 1 { .Some(std.f64.max(1.0 - lr, 0.50)) }
+                else { .None }
+            }
+        }
+        if mult_opt is .Some(mult) {
+            let _ = store.with_edge_mut(eid) { mut em =>
+                em.feedback_weight = std.f64.clamp(em.feedback_weight * mult, 0.25, 2.5)
+            }
+            if mult >= 1.0 { reinforced += 1 } else { attenuated += 1 }
+        }
+    }
+    EdgeFeedbackReport { reinforced, attenuated }
+}
+
+/// Applies online credit assignment from an executed agent episode into the hypergraph.
+pub fn record_episode_feedback(
+    mut store: agent_wiki.graph.HypergraphStore,
+    move fb: EpisodeFeedback,
+) -> FeedbackSummary fails { agent_wiki.WikiError } {
+    let reward = fb.outcome.reward()
+    let eff = std.f64.clamp(fb.efficiency, 0.05, 1.0)
+    let ts = fb.timestamp
+
+    // 1. Update discounted Beta-Bernoulli bandits on invoked Skills/Workflows.
+    let procedures_updated: u64 = 0
+    for proc_id in fb.invoked_procedures {
+        let ok = store.with_node_mut(proc_id) { mut node =>
+            node.bandit.observe(reward, eff, fb.context_tags)
+            if fb.outcome == .Success { node.actr.record_access(ts) }
+        }
+        if ok { procedures_updated += 1 }
+    }
+
+    // 2. ACT-R reinforcement ONLY on truly useful nodes.
+    let reinforced: Set<agent_wiki.model.NodeId> = Set.new()
+    for nid in fb.useful_nodes {
+        let ok = store.with_node_mut(nid) { mut node =>
+            node.actr.record_access(ts)
+        }
+        if ok { let _ = reinforced.insert(nid) }
+    }
+
+    // 3. Hebbian hyperedge plasticity.
+    let useful_set: Set<agent_wiki.model.NodeId> = Set.new()
+    for nid in fb.useful_nodes { let _ = useful_set.insert(nid) }
+    for nid in fb.invoked_procedures { let _ = useful_set.insert(nid) }
+    let edges_adjusted: u64 = 0
+
+    if useful_set.len() >= 2 {
+        let cand_edges: Set<agent_wiki.model.EdgeId> = Set.new()
+        let u_items = useful_set.items_view()
+        for i in 0..u_items.len() {
+            if store.incident_edges_view(u_items[i]) is .Some(inc) {
+                for k in 0..inc.len() { let _ = cand_edges.insert(inc[k]) }
+            }
+        }
+        let edge_list: Vec<agent_wiki.model.EdgeId> = []
+        let ce = cand_edges.items_view()
+        for i in 0..ce.len() { edge_list.push(ce[i]) }
+        edge_list.sort()
+
+        let found_coact = false
+        for eid in edge_list {
+            let shared: u64 = 0
+            if store.edge_view(eid) is .Some(e) {
+                for p in e.participants {
+                    if useful_set.contains(p.node) { shared += 1 }
+                }
+            }
+            if shared >= 2 {
+                found_coact = true
+                let outcome = fb.outcome
+                let _ = store.with_edge_mut(eid) { mut e =>
+                    match outcome {
+                        .Success => e.hebbian_weight = std.f64.min(e.hebbian_weight * 1.12, 3.5)
+                        .Partial => e.hebbian_weight = std.f64.min(e.hebbian_weight * 1.03, 3.5)
+                        .Failure => e.hebbian_weight = std.f64.max(e.hebbian_weight * 0.88, 0.20)
+                    }
+                }
+                edges_adjusted += 1
+            }
+        }
+
+        if fb.outcome == .Success && !found_coact {
+            let parts: Vec<agent_wiki.model.Participant> = []
+            let u_vec: Vec<agent_wiki.model.NodeId> = []
+            for i in 0..u_items.len() { u_vec.push(u_items[i]) }
+            u_vec.sort()
+            let lim = if u_vec.len() > 8 { 8 } else { u_vec.len() }
+            for i in 0..lim {
+                let nid = u_vec[i]
+                let role: agent_wiki.model.ParticipantRole = if fb.invoked_procedures.contains(nid) { .Procedure } else { .Context }
+                parts.push(agent_wiki.model.Participant.new(nid, role))
+            }
+            if parts.len() >= 2 {
+                let _ = try store.add_hyperedge(
+                    .EpisodeTrace,
+                    "episode_trace:${ts.raw}",
+                    move parts,
+                    0.85,
+                    agent_wiki.model.Opinion.from_source(.AgentObserved, 0.85),
+                    agent_wiki.model.BiTemporal.at(ts),
+                )
+                edges_adjusted += 1
+            }
+        }
+    }
+
+    // 3B. Cognee-style hyperedge feedback weights.
+    let useful_vec: Vec<agent_wiki.model.NodeId> = []
+    let uv_items = useful_set.items_view()
+    for i in 0..uv_items.len() { useful_vec.push(uv_items[i]) }
+    let ef_rep = apply_edge_feedback_weights(mut store, useful_vec, fb.retrieved_nodes, fb.outcome, 0.25)
+    let feedback_edges_updated = ef_rep.reinforced + ef_rep.attenuated
+
+    // 4. Automatic pitfall synthesis & SkillFailsUnder attachment on failure.
+    let pitfall_node: Option<agent_wiki.model.NodeId> = .None
+    if fb.outcome == .Failure && !fb.invoked_procedures.is_empty() {
+        if fb.error_note is .Some(err_text) {
+            if !err_text.trim().is_empty() {
+                let cut = if err_text.len() > 48 { err_text.floor_char_boundary(48) } else { err_text.len() }
+                let pref: view str = err_text[0..cut]
+                let pf_id = store.insert_raw_node(
+                    agent_wiki.model.NodeDraft.new(.Fact, "Pitfall: $pref", err_text.clone(), ts)
+                        .with_tags(fb.context_tags.clone())
+                        .with_trust(.AgentObserved, 0.88),
+                )
+                pitfall_node = .Some(pf_id)
+                for proc_id in fb.invoked_procedures {
+                    let parts: Vec<agent_wiki.model.Participant> = [
+                        agent_wiki.model.Participant.new(proc_id, .Procedure),
+                        agent_wiki.model.Participant.new(pf_id, .Context),
+                    ]
+                    for ctx_id in fb.failure_context_nodes {
+                        if ctx_id != proc_id && ctx_id != pf_id {
+                            parts.push(agent_wiki.model.Participant.new(ctx_id, .Context))
+                        }
+                    }
+                    let _ = try store.add_hyperedge(
+                        .SkillFailsUnder,
+                        "fails_under:${proc_id.label()}",
+                        move parts,
+                        1.0,
+                        agent_wiki.model.Opinion.from_source(.AgentObserved, 0.88),
+                        agent_wiki.model.BiTemporal.at(ts),
+                    )
+                    edges_adjusted += 1
+                }
+            }
+        }
+    }
+
+    // 5. Persist structured EpisodeRecord.
+    let episode_id = store.push_episode(agent_wiki.graph.EpisodeRecord {
+        id: agent_wiki.model.EpisodeId.new(0),
+        timestamp: ts,
+        query: fb.query,
+        context_tags: fb.context_tags,
+        retrieved_nodes: fb.retrieved_nodes,
+        useful_nodes: fb.useful_nodes,
+        action_sequence: fb.action_sequence,
+        invoked_procedures: fb.invoked_procedures,
+        outcome: fb.outcome,
+        efficiency: eff,
+        error_note: fb.error_note,
+    })
+
+    FeedbackSummary {
+        episode_id,
+        procedures_updated,
+        nodes_reinforced: reinforced.len(),
+        edges_adjusted,
+        feedback_edges_updated,
+        pitfall_node,
+    }
+}

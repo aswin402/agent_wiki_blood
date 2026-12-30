@@ -1,0 +1,247 @@
+namespace agent_wiki.io
+
+/// Schema v15 Portable JSON Record (using native `@derive(std.Json)`!).
+@derive(std.Json)
+pub struct JsonNodeRecord {
+    pub id: u64
+    pub kind: str
+    pub title: str
+    pub digest: str
+    pub body: str
+    pub tags: Vec<str>
+    pub status: str
+    pub valid_from: u64
+    pub tx_from: u64
+    pub trust: str
+    pub belief: f64
+    pub uncertainty: f64
+}
+
+@derive(std.Json)
+pub struct JsonEdgeRecord {
+    pub id: u64
+    pub kind: str
+    pub label: str
+    pub participants: Vec<u64>
+    pub weight: f64
+}
+
+@derive(std.Json)
+pub struct JsonWikiSnapshotV15 {
+    pub schema_version: u64
+    pub revision: u64
+    pub nodes: Vec<JsonNodeRecord>
+    pub edges: Vec<JsonEdgeRecord>
+}
+
+/// Encodes a `HypergraphStore` to Schema `v15` JSON string via `std.json.encode`!
+pub fn export_json_v15(store: agent_wiki.graph.HypergraphStore) -> str {
+    let nodes: Vec<JsonNodeRecord> = Vec.with_capacity(store.nodes.len())
+    for n in store.nodes {
+        nodes.push(JsonNodeRecord {
+            id: n.id.raw,
+            kind: std.text.show(n.kind),
+            title: n.title.clone(),
+            digest: n.content.digest.clone(),
+            body: n.content.full.clone(),
+            tags: n.tags.clone(),
+            status: std.text.show(n.status),
+            valid_from: n.temporal.valid_from.raw,
+            tx_from: n.temporal.tx_from.raw,
+            trust: std.text.show(n.source_trust),
+            belief: n.opinion.belief,
+            uncertainty: n.opinion.uncertainty,
+        })
+    }
+    let edges: Vec<JsonEdgeRecord> = Vec.with_capacity(store.edges.len())
+    for e in store.edges {
+        let ps: Vec<u64> = []
+        for p in e.participants { ps.push(p.node.raw) }
+        edges.push(JsonEdgeRecord {
+            id: e.id.raw,
+            kind: std.text.show(e.kind),
+            label: e.label.clone(),
+            participants: ps,
+            weight: e.base_weight,
+        })
+    }
+    std.json.encode(JsonWikiSnapshotV15 { schema_version: 15, revision: store.revision, nodes, edges })
+}
+
+/// Google Cloud OKF v0.3 Open Knowledge Format Interop Envelope (Track 18 & 37)!
+@derive(std.Json)
+pub struct OkfV03Document {
+    pub okf_version: str
+    pub id: str
+    pub title: str
+    pub summary: str
+    pub body: str
+    pub tags: Vec<str>
+    pub trust_level: str
+    pub resource_uri: str
+    pub sha256_attestation: str
+}
+
+pub fn export_okf_v03(node: agent_wiki.model.Node) -> str {
+    let h = std.crypto.Sha256.new()
+    let raw: [u8] = node.content.full
+    h.update(raw)
+    let hex = sha256_hex_str(h.finish())
+    std.json.encode(OkfV03Document {
+        okf_version: "0.3",
+        id: node.id.label(),
+        title: node.title.clone(),
+        summary: node.content.digest.clone(),
+        body: node.content.full.clone(),
+        tags: node.tags.clone(),
+        trust_level: std.text.show(node.source_trust),
+        resource_uri: if node.resource_uri is .Some(u) { u.clone() } else { agent_wiki.retrieval.node_vfs_uri(node) },
+        sha256_attestation: hex,
+    })
+}
+
+/// Pure-Blood `MarkItDown` Multi-Format Extractor (HTML, CSV, JSON, and ZIP-backed Office XML via `std.compress.deflate`!) (Track 32)!
+pub fn markitdown_strip_html(html: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(html.len())
+    let raw: [u8] = html
+    let in_tag = false
+    let prev_space = true
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b == '<' {
+            in_tag = true
+        } else if b == '>' {
+            in_tag = false
+            if !prev_space { out.push_byte(' '); prev_space = true }
+        } else if !in_tag {
+            if std.text.is_ascii_space(b) {
+                if !prev_space { out.push_byte(' '); prev_space = true }
+            } else {
+                out.push_byte(b)
+                prev_space = false
+            }
+        }
+    }
+    (out.to_str() catch { _ => "" }).trim()
+}
+
+/// Extracts uncompressed or RFC-1951 DEFLATE-compressed text entries from a raw ZIP archive
+/// (used for `.docx` `word/document.xml`, `.xlsx`, `.pptx` without external dependencies)!
+pub fn extract_zip_text_entries(zip_bytes: [u8], max_out_bytes: u64) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = zip_bytes.len()
+    let cur: u64 = 0
+    while cur + 30 <= n {
+        // Local File Header signature `PK\x03\x04` (0x04034b50).
+        if zip_bytes[cur] != 0x50 || zip_bytes[cur + 1] != 0x4B || zip_bytes[cur + 2] != 0x03 || zip_bytes[cur + 3] != 0x04 {
+            break
+        }
+        let method: u64 = zip_bytes[cur + 8].to_u64() | (zip_bytes[cur + 9].to_u64() << 8)
+        let comp_sz: u64 = z_rd_u32(zip_bytes, cur + 18).to_u64()
+        let name_len: u64 = zip_bytes[cur + 26].to_u64() | (zip_bytes[cur + 27].to_u64() << 8)
+        let extra_len: u64 = zip_bytes[cur + 28].to_u64() | (zip_bytes[cur + 29].to_u64() << 8)
+        let name_start = cur + 30
+        let data_start = name_start + name_len + extra_len
+        if data_start + comp_sz > n { break }
+        let name = std.text.from_utf8_slice(zip_bytes[name_start..(name_start + name_len)]) catch { _ => "" }
+        let payload = zip_bytes[data_start..(data_start + comp_sz)]
+        if method == 0 {
+            if (try std.text.from_utf8_slice(payload)) is .Ok(txt) {
+                out.push((name, if txt.contains("<") { markitdown_strip_html(txt) } else { txt }))
+            }
+        } else if method == 8 {
+            // Native Blood `std.compress.deflate.inflate_raw` with zip-bomb cap (`max_out_bytes`)!
+            if (try std.compress.deflate.inflate_raw(payload, max_out_bytes)) is .Ok(dec) {
+                if (try std.text.from_utf8_slice(dec.view_of())) is .Ok(txt) {
+                    out.push((name, if txt.contains("<") { markitdown_strip_html(txt) } else { txt }))
+                }
+            }
+        }
+        cur = data_start + comp_sz
+    }
+    out
+}
+
+priv fn z_rd_u32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+}
+
+/// Generates a syntactically valid Mermaid architecture flowchart + validates syntax (Tracks 10 & 12)!
+pub fn render_mermaid_flowchart(store: agent_wiki.graph.HypergraphStore, max_edges: u64) -> str {
+    let sb = std.text.Builder.with_capacity(1024)
+    sb.push_str("flowchart TD\n")
+    let emitted: u64 = 0
+    for e in store.edges {
+        if emitted >= max_edges { break }
+        if e.participants.len() >= 2 {
+            let a = e.participants[0].node
+            let b = e.participants[1].node
+            if store.node_view(a) is .Some(na) && store.node_view(b) is .Some(nb) {
+                let ta = sanitize_mermaid_label(na.title)
+                let tb = sanitize_mermaid_label(nb.title)
+                let lbl = sanitize_mermaid_label(e.label)
+                sb.push_str("  N${a.raw}[\"$ta\"] -->|$lbl| N${b.raw}[\"$tb\"]\n")
+                emitted += 1
+            }
+        }
+    }
+    sb.finish()
+}
+
+pub fn validate_mermaid_syntax(src: str) -> bool {
+    let t = src.trim()
+    (t.starts_with("flowchart ") || t.starts_with("graph ") || t.starts_with("sequenceDiagram") || t.starts_with("erDiagram"))
+        && !t.contains("<script")
+}
+
+priv fn sanitize_mermaid_label(s: str) -> str {
+    s.replace("\"", "'").replace("\n", " ").replace("[", "(").replace("]", ")")
+}
+
+/// Compiles a standalone zero-JS Static HTML Wiki Atlas from `store` (Track 12)!
+pub fn render_static_html_site(store: agent_wiki.graph.HypergraphStore, title: str) -> str {
+    let sb = std.text.Builder.with_capacity(2048)
+    sb.push_str("<!doctype html><html><head><meta charset=\"utf-8\"><title>$title</title></head><body><h1>$title</h1><ul>\n")
+    for n in store.nodes {
+        if n.status != .Active { continue }
+        let safe_t = n.title.replace("<", "&lt;").replace(">", "&gt;")
+        let safe_d = n.content.digest.replace("<", "&lt;").replace(">", "&gt;")
+        sb.push_str("<li><b>${n.id.label()}</b> $safe_t &mdash; $safe_d</li>\n")
+    }
+    sb.push_str("</ul></body></html>\n")
+    sb.finish()
+}
+
+test "json v15, OKF v0.3, MarkItDown DEFLATE ZIP extraction, Mermaid, and Static HTML site" {
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let id = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.WikiPage, "Storage Engine", "Dense slot store + WAL", now).with_tags(["storage"]))
+    let j = export_json_v15(store)
+    assert j.contains("\"schema_version\":15") && j.contains("Storage Engine")
+    if store.node_view(id) is .Some(nd) {
+        let okf = export_okf_v03(nd)
+        assert okf.contains("\"okf_version\":\"0.3\"")
+    }
+    assert markitdown_strip_html("<h1>Hello</h1><p>World <b>42</b></p>") == "Hello World 42"
+
+    // Build a real RFC-1951 DEFLATE ZIP entry in memory and verify MarkItDown inflates + strips XML!
+    let xml = "<w:document><w:p><w:t>Blood Native Deflate Works</w:t></w:p></w:document>"
+    let xml_b: [u8] = xml
+    let comp = std.compress.deflate.deflate(xml_b)
+    let fname = "word/document.xml"
+    let z = std.bytes.Bytes.new()
+    z.push_u32_le(0x04034B50)
+    z.push_u16_le(20); z.push_u16_le(0); z.push_u16_le(8) // method = 8 (DEFLATE)
+    z.push_u16_le(0); z.push_u16_le(0); z.push_u32_le(0)
+    z.push_u32_le(comp.len().to_u32()); z.push_u32_le(xml.len().to_u32())
+    z.push_u16_le(fname.len().to_u16()); z.push_u16_le(0)
+    z.push_str(fname)
+    z.push_bytes(comp.view_of())
+    let entries = extract_zip_text_entries(z.view_of(), 65536)
+    assert entries.len() == 1 && entries[0].1 == "Blood Native Deflate Works"
+
+    let mmd = render_mermaid_flowchart(store, 20)
+    assert validate_mermaid_syntax(mmd)
+    let html = render_static_html_site(store, "AgentWiki Atlas")
+    assert html.contains("Storage Engine")
+}

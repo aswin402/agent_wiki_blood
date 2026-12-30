@@ -1,0 +1,59 @@
+namespace agent_wiki.retrieval
+
+/// Composable structured metadata pre-filter (`LEANN`-style predicate AST).
+pub enum MetadataFilter {
+    HasTag(str)
+    HasAnyTag(Vec<str>)
+    SourceTrustAtLeast(agent_wiki.model.SourceTrust)
+    MinConfidence(f64)
+    FrontmatterEquals { key: str, value: str }
+    WithinKm { lat: f64, lon: f64, max_km: f64 }
+    InGeoRegion(str)
+    MemoryTierIs(agent_wiki.model.MemoryTier)
+    And(Vec<MetadataFilter>)
+    Or(Vec<MetadataFilter>)
+    Not(Vec<MetadataFilter>)
+}
+
+pub fn MetadataFilter.matches(f: MetadataFilter, node: agent_wiki.model.Node) -> bool {
+    match f {
+        .HasTag(tag) => {
+            let clean = std.text.ascii_lower_str(tag.trim())
+            node.tags.contains(clean)
+        }
+        .HasAnyTag(tags) => {
+            for t in tags {
+                let clean = std.text.ascii_lower_str(t.trim())
+                if node.tags.contains(clean) { return true }
+            }
+            false
+        }
+        .SourceTrustAtLeast(min_t) => node.source_trust.authority_rank() >= min_t.authority_rank()
+        .MinConfidence(min_c) => node.opinion.projected_probability() >= min_c
+        .FrontmatterEquals { key, value } => {
+            if node.extra_frontmatter.get_view(key) is .Some(v) { v == value } else { false }
+        }
+        .WithinKm { lat, lon, max_km } => {
+            if node.geo_location is .Some(g) {
+                if g.distance_km(lat, lon) is .Some(d) { d <= max_km } else { false }
+            } else {
+                false
+            }
+        }
+        .InGeoRegion(reg) => {
+            if node.geo_location is .Some(g) { g.matches_region(reg) } else { false }
+        }
+        .MemoryTierIs(t) => node.memory_tier == t
+        .And(subs) => {
+            for s in subs { if !s.matches(node) { return false } }
+            true
+        }
+        .Or(subs) => {
+            for s in subs { if s.matches(node) { return true } }
+            false
+        }
+        .Not(inner) => {
+            if inner.is_empty() { true } else { !inner[0].matches(node) }
+        }
+    }
+}

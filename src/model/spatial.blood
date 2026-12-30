@@ -1,0 +1,107 @@
+namespace agent_wiki.model
+
+const EARTH_MEAN_RADIUS_KM: f64 = 6371.0088
+
+/// Optional WGS84 coordinates and/or hierarchical geographic scope (`Hyper-Extract`).
+@derive(Eq, Show)
+pub struct GeoLocation {
+    pub lat: Option<f64> = .None
+    pub lon: Option<f64> = .None
+    pub geo_region: Option<str> = .None
+    pub zone: Option<str> = .None
+}
+
+pub fn GeoLocation.coords(lat: f64, lon: f64) -> GeoLocation {
+    GeoLocation {
+        lat: .Some(std.f64.clamp(lat, -90.0, 90.0)),
+        lon: .Some(std.f64.clamp(lon, -180.0, 180.0)),
+        geo_region: .None,
+        zone: .None,
+    }
+}
+
+pub fn GeoLocation.for_region(r: str) -> GeoLocation {
+    let clean = std.text.ascii_lower_str(r.trim())
+    GeoLocation {
+        lat: .None,
+        lon: .None,
+        geo_region: if clean.is_empty() { .None } else { .Some(clean) },
+        zone: .None,
+    }
+}
+
+pub fn GeoLocation.with_region(move g: GeoLocation, r: str) -> GeoLocation {
+    let clean = std.text.ascii_lower_str(r.trim())
+    GeoLocation {
+        geo_region: if clean.is_empty() { .None } else { .Some(clean) },
+        ..g
+    }
+}
+
+pub fn GeoLocation.with_zone(move g: GeoLocation, z: str) -> GeoLocation {
+    let clean = std.text.ascii_lower_str(z.trim())
+    GeoLocation {
+        zone: if clean.is_empty() { .None } else { .Some(clean) },
+        ..g
+    }
+}
+
+pub fn GeoLocation.is_empty(g: GeoLocation) -> bool {
+    g.lat is .None && g.lon is .None && g.geo_region is .None && g.zone is .None
+}
+
+pub fn GeoLocation.distance_km(g: GeoLocation, other_lat: f64, other_lon: f64) -> Option<f64> {
+    let .Some(la) = g.lat else { return .None }
+    let .Some(lo) = g.lon else { return .None }
+    .Some(haversine_km(la, lo, other_lat, other_lon))
+}
+
+pub fn GeoLocation.in_bbox(g: GeoLocation, min_lat: f64, min_lon: f64, max_lat: f64, max_lon: f64) -> bool {
+    let .Some(la) = g.lat else { return false }
+    let .Some(lo) = g.lon else { return false }
+    let lo_lat = std.f64.min(min_lat, max_lat)
+    let hi_lat = std.f64.max(min_lat, max_lat)
+    let lo_lon = std.f64.min(min_lon, max_lon)
+    let hi_lon = std.f64.max(min_lon, max_lon)
+    la >= lo_lat && la <= hi_lat && lo >= lo_lon && lo <= hi_lon
+}
+
+pub fn GeoLocation.matches_region(g: GeoLocation, target: str) -> bool {
+    let .Some(actual) = g.geo_region else { return false }
+    let a = std.text.ascii_lower_str(actual.trim())
+    let t = std.text.ascii_lower_str(target.trim())
+    if a == t { return true }
+    if a.starts_with(t) && a.len() > t.len() {
+        let next = a.byte(t.len())
+        return next == '/' || next == ':'
+    }
+    false
+}
+
+/// Exact WGS84 Haversine great-circle distance in kilometers.
+pub fn haversine_km(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    let deg2rad = std.f64.PI / 180.0
+    let r_lat1 = lat1 * deg2rad
+    let r_lat2 = lat2 * deg2rad
+    let d_lat = (lat2 - lat1) * deg2rad
+    let d_lon = (lon2 - lon1) * deg2rad
+    let sin_lat = std.f64.sin(d_lat * 0.5)
+    let sin_lon = std.f64.sin(d_lon * 0.5)
+    let a = std.f64.clamp(
+        sin_lat * sin_lat + std.f64.cos(r_lat1) * std.f64.cos(r_lat2) * sin_lon * sin_lon,
+        0.0,
+        1.0,
+    )
+    let c = 2.0 * std.f64.atan2(std.f64.sqrt(a), std.f64.sqrt(1.0 - a))
+    EARTH_MEAN_RADIUS_KM * c
+}
+
+test "haversine and hierarchical regions" {
+    let sf = GeoLocation.coords(37.7749, -122.4194).with_region("us-west/california").with_zone("us-west-1a")
+    let .Some(oak_d) = sf.distance_km(37.8044, -122.2712) else { assert false; return }
+    assert oak_d >= 10.0 && oak_d <= 18.0
+    assert sf.matches_region("us-west")
+    assert sf.matches_region("us-west/california")
+    assert !sf.matches_region("us")
+    assert sf.in_bbox(37.0, -123.0, 38.5, -121.0)
+}

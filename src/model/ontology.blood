@@ -1,0 +1,363 @@
+namespace agent_wiki.model
+
+/// Single domain type inside an `OntologySchema`.
+@derive(Eq, Show)
+pub struct OntologyType {
+    pub name: str
+    pub parent: Option<str> = .None
+    pub description: str = ""
+    pub aliases: Vec<str>
+}
+
+pub fn OntologyType.new(name: str, parent: Option<str>, description: str) -> OntologyType {
+    OntologyType { name: name.clone(), parent: parent.clone(), description: description.clone(), aliases: [] }
+}
+
+pub fn OntologyType.with_aliases(move ty: OntologyType, move aliases: Vec<str>) -> OntologyType {
+    OntologyType { aliases, ..ty }
+}
+
+/// Allowed typed relation triple `(subject_type, predicate, object_type)`.
+@derive(Eq, Show)
+pub struct AllowedRelation {
+    pub subject_type: str
+    pub predicate: str
+    pub object_type: str
+}
+
+/// Structural violation flagged when a hyperedge breaks an `AllowedRelation` rule.
+@derive(Eq, Show)
+pub struct OntologyViolation {
+    pub edge_id: EdgeId
+    pub subject_node: NodeId
+    pub object_node: NodeId
+    pub predicate: str
+    pub subject_type: str
+    pub object_type: str
+    pub detail: str
+}
+
+/// Declarative domain ontology storing `is_a` type hierarchies, aliases, and relation constraints.
+pub struct OntologySchema {
+    pub name: str
+    pub types: Map<str, OntologyType>
+    pub allowed_relations: Vec<AllowedRelation>
+}
+
+pub fn OntologySchema.new(name: str) -> OntologySchema {
+    OntologySchema { name: name.clone(), types: Map.new(), allowed_relations: [] }
+}
+
+pub fn OntologySchema.empty() -> OntologySchema {
+    OntologySchema.new("")
+}
+
+pub fn OntologySchema.is_empty(ont: OntologySchema) -> bool {
+    ont.types.is_empty() && ont.allowed_relations.is_empty()
+}
+
+pub fn OntologySchema.add_type(mut ont: OntologySchema, move ty: OntologyType) {
+    let key = norm_ont_key(ty.name)
+    if !key.is_empty() {
+        ont.types.insert(move key, move ty)
+    }
+}
+
+pub fn OntologySchema.add_relation(mut ont: OntologySchema, move rel: AllowedRelation) {
+    if !rel.predicate.trim_view().is_empty() {
+        ont.allowed_relations.push(move rel)
+    }
+}
+
+pub fn OntologySchema.canonicalize(ont: OntologySchema, term: str) -> Option<str> {
+    let needle = norm_ont_key(term)
+    if needle.is_empty() { return .None }
+    if ont.types.contains(needle) { return .Some(needle) }
+    let keys = ont.types.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if ont.types.get_view(k) is .Some(ty) {
+            for a in ty.aliases {
+                if norm_ont_key(a) == needle {
+                    return .Some(k.clone())
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn OntologySchema.ancestors(ont: OntologySchema, type_name: str) -> Vec<str> {
+    let .Some(start) = ont.canonicalize(type_name) else { return [] }
+    let out: Vec<str> = []
+    let visited: Set<str> = Set.new()
+    let cursor: Option<str> = .Some(start)
+    while cursor is .Some(cur) {
+        if !visited.insert(cur.clone()) { break }
+        out.push(cur.clone())
+        let next: Option<str> = if ont.types.get_view(cur) is .Some(ty) {
+            match ty.parent {
+                .Some(p) => ont.canonicalize(p)
+                .None => .None
+            }
+        } else {
+            .None
+        }
+        cursor = next
+    }
+    out
+}
+
+pub fn OntologySchema.descendants(ont: OntologySchema, type_name: str) -> Vec<str> {
+    let .Some(root) = ont.canonicalize(type_name) else { return [] }
+    let children_map: Map<str, Vec<str>> = Map.new()
+    let keys = ont.types.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if ont.types.get_view(k) is .Some(ty) {
+            if ty.parent is .Some(p) {
+                if ont.canonicalize(p) is .Some(pk) {
+                    children_map.push_entry(move pk, k.clone())
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let _ = seen.insert(root.clone())
+    let queue: Vec<str> = [root]
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        if children_map.get_view(cur) is .Some(kids) {
+            for kid in kids {
+                if seen.insert(kid.clone()) {
+                    out.push(kid.clone())
+                    queue.push(kid.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn OntologySchema.is_subtype_of(ont: OntologySchema, child: str, ancestor: str) -> bool {
+    let .Some(target) = ont.canonicalize(ancestor) else {
+        return norm_ont_key(child) == norm_ont_key(ancestor)
+    }
+    let ancs = ont.ancestors(child)
+    for a in ancs {
+        if a == target { return true }
+    }
+    false
+}
+
+pub fn OntologySchema.validate_relation(ont: OntologySchema, subj: str, pred: str, obj: str) -> bool {
+    let pkey = norm_ont_key(pred)
+    let matched_any_rule = false
+    for r in ont.allowed_relations {
+        if norm_ont_key(r.predicate) == pkey {
+            matched_any_rule = true
+            if ont.is_subtype_of(subj, r.subject_type) && ont.is_subtype_of(obj, r.object_type) {
+                return true
+            }
+        }
+    }
+    !matched_any_rule
+}
+
+/// Strict word-boundary ontological query expansion (no raw substring false positives).
+pub fn OntologySchema.expand_query_terms(ont: OntologySchema, query: str) -> Vec<str> {
+    if ont.types.is_empty() { return [] }
+    let low_q = std.text.ascii_lower_str(query)
+    let raw_words = split_ont_words(low_q)
+    let word_set: Set<str> = Set.new()
+    for w in raw_words {
+        let _ = word_set.insert(w.clone())
+        let _ = word_set.insert(singularize_word(w))
+    }
+    let phrase_set: Set<str> = Set.new()
+    for n in 2u64..=3u64 {
+        if raw_words.len() >= n {
+            for i in 0..(raw_words.len() - n + 1) {
+                let pb = std.text.Builder.new()
+                let sb = std.text.Builder.new()
+                for j in 0..n {
+                    if j > 0 {
+                        pb.push_str(" ")
+                        sb.push_str(" ")
+                    }
+                    let w = raw_words[i + j]
+                    pb.push_str(w)
+                    if j + 1 == n {
+                        sb.push_str(singularize_word(w))
+                    } else {
+                        sb.push_str(w)
+                    }
+                }
+                let _ = phrase_set.insert(pb.finish())
+                let _ = phrase_set.insert(sb.finish())
+            }
+        }
+    }
+
+    let matched_types: Vec<str> = []
+    let keys = ont.types.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if ont.types.get_view(k) is .Some(ty) {
+            let spaced = camel_to_spaced(ty.name)
+            let hit = matches_ont_term(k, word_set, phrase_set)
+                || matches_ont_term(ty.name, word_set, phrase_set)
+                || (spaced.contains(" ") && matches_ont_term(spaced, word_set, phrase_set))
+            let alias_hit = false
+            if !hit {
+                for a in ty.aliases {
+                    if matches_ont_term(a, word_set, phrase_set) {
+                        alias_hit = true
+                        break
+                    }
+                }
+            }
+            if hit || alias_hit {
+                matched_types.push(k.clone())
+            }
+        }
+    }
+
+    let exp_set: Set<str> = Set.new()
+    let exp_vec: Vec<str> = []
+    for mkey in matched_types {
+        if ont.types.get_view(mkey) is .Some(ty) {
+            for a in ty.aliases {
+                let al = std.text.ascii_lower_str(a.trim())
+                if !al.is_empty() && !matches_ont_term(al, word_set, phrase_set) {
+                    if exp_set.insert(al.clone()) { exp_vec.push(al) }
+                }
+            }
+        }
+        let descs = ont.descendants(mkey)
+        for desc in descs {
+            if ont.types.get_view(desc) is .Some(dty) {
+                let dn = std.text.ascii_lower_str(dty.name.trim())
+                if !dn.is_empty() && !matches_ont_term(dn, word_set, phrase_set) {
+                    if exp_set.insert(dn.clone()) { exp_vec.push(dn) }
+                }
+                for a in dty.aliases {
+                    let al = std.text.ascii_lower_str(a.trim())
+                    if !al.is_empty() && !matches_ont_term(al, word_set, phrase_set) {
+                        if exp_set.insert(al.clone()) { exp_vec.push(al) }
+                    }
+                }
+            }
+        }
+    }
+    exp_vec.sort()
+    if exp_vec.len() > 16 { exp_vec.truncate(16) }
+    exp_vec
+}
+
+priv fn matches_ont_term(term: str, word_set: Set<str>, phrase_set: Set<str>) -> bool {
+    let t = std.text.ascii_lower_str(term.trim())
+    if t.is_empty() { return false }
+    if t.contains(" ") {
+        let parts = split_ont_words(t)
+        let sb = std.text.Builder.new()
+        for i in 0..parts.len() {
+            if i > 0 { sb.push_str(" ") }
+            sb.push_str(singularize_word(parts[i]))
+        }
+        let joined = sb.finish()
+        phrase_set.contains(t) || phrase_set.contains(joined)
+    } else {
+        word_set.contains(t) || word_set.contains(singularize_word(t))
+    }
+}
+
+priv fn split_ont_words(s: str) -> Vec<str> {
+    let bs: [u8] = s
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let in_w = false
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = std.text.is_ascii_alnum(b) || b == '_' || b == '-'
+        if ok {
+            if !in_w { start = i; in_w = true }
+        } else if in_w {
+            if i - start >= 2 {
+                let slice: view str = s[start..i]
+                out.push(slice.to_owned())
+            }
+            in_w = false
+        }
+    }
+    if in_w && bs.len() - start >= 2 {
+        let slice: view str = s[start..bs.len()]
+        out.push(slice.to_owned())
+    }
+    out
+}
+
+priv fn norm_ont_key(s: str) -> str {
+    let bs: [u8] = s
+    let b = std.text.Builder.with_capacity(bs.len())
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if std.text.is_ascii_alnum(c) {
+            b.push_byte(std.text.ascii_lower(c))
+        }
+    }
+    b.finish()
+}
+
+priv fn singularize_word(word: str) -> str {
+    let w = word.trim()
+    let n = w.len()
+    if n >= 5 && w.ends_with("ies") {
+        let p: view str = w[0..(n - 3)]
+        return "${p}y"
+    }
+    if n >= 5 && (w.ends_with("ches") || w.ends_with("shes") || w.ends_with("xes")) {
+        let p: view str = w[0..(n - 2)]
+        return p.to_owned()
+    }
+    if n >= 4 && w.ends_with("s") && !w.ends_with("ss") {
+        let p: view str = w[0..(n - 1)]
+        return p.to_owned()
+    }
+    w
+}
+
+priv fn camel_to_spaced(s: str) -> str {
+    let bs: [u8] = s
+    let b = std.text.Builder.with_capacity(bs.len() + 4)
+    for i in 0..bs.len() {
+        let c = bs[i]
+        if i > 0 && std.text.is_ascii_upper(c) && std.text.is_ascii_lower(bs[i - 1]) {
+            b.push_byte(' ')
+        }
+        if c < 128 {
+            b.push_byte(std.text.ascii_lower(c))
+        }
+    }
+    b.finish()
+}
+
+test "ontology hierarchy and strict boundary expansion" {
+    let ont = OntologySchema.new("data_platform")
+    ont.add_type(OntologyType.new("Storage", .None, "Storage layer"))
+    ont.add_type(OntologyType.new("RelationalDB", .Some("Storage"), "SQL db").with_aliases(["relational database", "rdbms"]))
+    ont.add_type(OntologyType.new("PostgreSQL", .Some("RelationalDB"), "Postgres").with_aliases(["postgres", "pg"]))
+    ont.add_type(OntologyType.new("Service", .None, "App service"))
+    ont.add_relation(AllowedRelation { subject_type: "Service", predicate: "uses_database", object_type: "Storage" })
+
+    assert ont.is_subtype_of("pg", "Storage")
+    assert ont.validate_relation("Service", "uses_database", "PostgreSQL")
+    assert !ont.validate_relation("PostgreSQL", "uses_database", "Service")
+
+    let exp = ont.expand_query_terms("which relational database backs checkout?")
+    assert exp.contains("postgresql")
+    assert exp.contains("postgres")
+}

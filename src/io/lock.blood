@@ -1,0 +1,50 @@
+namespace agent_wiki.io
+
+/// Executes `f` under an OS-enforced exclusive POSIX `flock` (`std.sys.Fs.try_lock_path` / `lock_path`)
+/// on `<db_path>.lock`, guaranteeing zero concurrent write corruption and automatic kernel release on crash!
+pub fn with_exclusive_wiki_lock<R>(
+    db_path: str,
+    f: () -> R fails E,
+) -> R needs { std.sys.Fs } fails { agent_wiki.WikiError, E } {
+    let lock_path = "$db_path.lock"
+    let lock = std.sys.Fs.lock_path(lock_path, .Exclusive) catch {
+        e => fail agent_wiki.WikiError.Io("lock_path failed: ${std.text.show(e)}")
+    }
+    defer { lock.release() }
+    f()?
+}
+
+/// Non-blocking lock probe: returns `true` if the exclusive lock was acquired and immediately released!
+pub fn try_probe_wiki_lock(db_path: str) -> bool needs { std.sys.Fs } {
+    let lock_path = "$db_path.lock"
+    let opt = std.sys.Fs.try_lock_path(lock_path, .Exclusive) catch { _ => return false }
+    match move opt {
+        .Some(lk) => {
+            lk.release()
+            true
+        }
+        .None => false
+    }
+}
+
+/// Validates atomic stale-lock cleanup (checks if an older `.lock` file is unheld and recovers cleanly).
+pub fn recover_stale_lock(db_path: str) -> bool needs { std.sys.Fs } {
+    let lock_path = "$db_path.lock"
+    if !try_probe_wiki_lock(db_path) { return false }
+    let _ = try std.sys.Fs.remove(lock_path)
+    true
+}
+
+test "os-native exclusive wiki lock blocks concurrent try_lock and recovers cleanly on release" {
+    provide { std.sys.Host } {
+        let p = "/tmp/agent_wiki_blood_lock_unit.awbin"
+        let lp = "$p.lock"
+        let lk = std.sys.Fs.lock_path(lp, .Exclusive)?
+        // While held exclusively, another non-blocking probe MUST fail (`None`)!
+        assert !try_probe_wiki_lock(p)
+        lk.release()
+        // Immediately after release, exclusive lock succeeds again!
+        assert try_probe_wiki_lock(p)
+        assert recover_stale_lock(p)
+    }
+}

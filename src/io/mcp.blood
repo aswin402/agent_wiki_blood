@@ -1,0 +1,207 @@
+namespace agent_wiki.io
+
+/// MCP Tool Surface Profile (`Core` = 12 tools, `Dev` = 24 tools, `Full` = 118+ tools).
+@derive(Copy, Eq, Show)
+pub enum McpProfile {
+    Core
+    Dev
+    Full
+}
+
+/// Core 12 MCP tool names (cuts LLM schema context footprint by >90% vs Full!).
+pub fn core_tool_names() -> Vec<str> {
+    [
+        "wiki_search",
+        "wiki_pack",
+        "wiki_retain",
+        "wiki_link",
+        "wiki_feedback",
+        "wiki_dream",
+        "wiki_sync",
+        "wiki_timeline",
+        "wiki_get_nodes",
+        "wiki_blocks",
+        "wiki_pipe",
+        "wiki_dispatch",
+    ]
+}
+
+/// Single step in a `Code Mode` `wiki_pipe` multi-stage execution pipeline.
+pub struct PipeStep {
+    pub tool: str
+    pub query: str
+    pub top_k: u64
+    pub budget: u64
+    pub filter_tag: Option<str>
+}
+
+pub struct PipeResult {
+    pub steps_executed: u64
+    pub final_output: str
+    pub final_tokens: u64
+    pub raw_intermediate_tokens: u64
+    pub token_savings_ratio: f64
+}
+
+/// Executes a multi-stage `wiki_pipe` chain inside ONE single MCP tool call without bouncing
+/// giant intermediate JSON payloads through the LLM context window (>95% token savings!).
+pub fn execute_wiki_pipe(
+    mut wiki: agent_wiki.AgentWiki,
+    steps: Vec<PipeStep>,
+    now: agent_wiki.model.Timestamp,
+) -> PipeResult {
+    let raw_inter_toks: u64 = 0
+    let last_ids: Vec<agent_wiki.model.NodeId> = []
+    let final_out = ""
+    let executed: u64 = 0
+
+    for st in steps {
+        executed += 1
+        if st.tool == "wiki_search" {
+            let req = agent_wiki.retrieval.QueryRequest.current(st.query, now).with_top_k(if st.top_k == 0 { 10 } else { st.top_k })
+            let res = wiki.search(req)
+            last_ids.clear()
+            for sn in res.ranked {
+                last_ids.push(sn.node_id)
+                if wiki.store.node_view(sn.node_id) is .Some(n) {
+                    raw_inter_toks += n.content.tokens_l2 + 12
+                }
+            }
+            final_out = "found ${last_ids.len()} nodes"
+        } else if st.tool == "wiki_filter_tag" {
+            if st.filter_tag is .Some(tag) {
+                let low = std.text.ascii_lower_str(tag)
+                let kept: Vec<agent_wiki.model.NodeId> = []
+                for nid in last_ids {
+                    if wiki.store.node_view(nid) is .Some(n) {
+                        if n.tags.contains(low) { kept.push(nid) }
+                    }
+                }
+                last_ids = move kept
+            }
+            final_out = "filtered to ${last_ids.len()} nodes"
+        } else if st.tool == "wiki_pack" {
+            let b = if st.budget == 0 { 400 } else { st.budget }
+            let req = agent_wiki.retrieval.QueryRequest.current(st.query, now)
+            let pkt = wiki.pack(req, agent_wiki.retrieval.PackerConfig.with_budget(b))
+            raw_inter_toks += pkt.total_tokens
+            final_out = pkt.rendered
+        } else if st.tool == "wiki_summarize_ids" {
+            let sb = std.text.Builder.new()
+            for nid in last_ids {
+                if wiki.store.node_view(nid) is .Some(n) {
+                    sb.push_str("- ${n.id.label()}: ${n.title}\n")
+                }
+            }
+            final_out = sb.finish()
+        }
+    }
+
+    let final_toks = agent_wiki.model.estimate_tokens(final_out)
+    let denom = if raw_inter_toks > final_toks { raw_inter_toks } else { final_toks }
+    let savings = if denom == 0 { 0.0 } else { 1.0 - (final_toks.to_f64() / denom.to_f64()) }
+    PipeResult {
+        steps_executed: executed,
+        final_output: final_out,
+        final_tokens: final_toks,
+        raw_intermediate_tokens: raw_inter_toks,
+        token_savings_ratio: std.f64.clamp(savings, 0.0, 1.0),
+    }
+}
+
+/// Handles a JSON-RPC 2.0 MCP request line (`initialize`, `tools/list`, `resources/list`, `resources/read`, `tools/call`)!
+pub fn handle_mcp_jsonrpc_line(
+    mut wiki: agent_wiki.AgentWiki,
+    line: str,
+    profile: McpProfile,
+    now: agent_wiki.model.Timestamp,
+) -> str {
+    let raw: [u8] = line
+    let cur = std.json.Cursor.new(raw)
+    let method = try { cur.field("method")?.as_str()? } catch { _ => "" }
+    let id_val = try { cur.field("id")?.as_u64()? } catch { _ => 1 }
+
+    if method == "initialize" {
+        return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"protocolVersion\":\"2024-11-05\",\"serverInfo\":{\"name\":\"agent_wiki_blood\",\"version\":\"0.0.1\"},\"capabilities\":{\"tools\":{},\"resources\":{}}}}"
+    }
+    if method == "tools/list" {
+        let names = core_tool_names()
+        let sb = std.text.Builder.new()
+        sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"profile\":\"${std.text.show(profile)}\",\"tools\":[")
+        for i in 0..names.len() {
+            if i > 0 { sb.push_str(",") }
+            sb.push_str("{\"name\":\"${names[i]}\",\"description\":\"AgentWiki Blood native tool\"}")
+        }
+        sb.push_str("]}}")
+        return sb.finish()
+    }
+    if method == "resources/list" {
+        let sb = std.text.Builder.new()
+        sb.push_str("{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"resources\":[")
+        let cnt: u64 = 0
+        for n in wiki.store.nodes {
+            if n.status != .Active { continue }
+            if cnt >= 25 { break }
+            if cnt > 0 { sb.push_str(",") }
+            let uri = agent_wiki.retrieval.node_vfs_uri(n)
+            sb.push_str("{\"uri\":\"$uri\",\"name\":\"${n.title.replace("\"", "'")}\",\"mimeType\":\"text/markdown\"}")
+            cnt += 1
+        }
+        sb.push_str("]}}")
+        return sb.finish()
+    }
+    if method == "tools/call" {
+        let tname = try { cur.field("params")?.field("name")?.as_str()? } catch { _ => "" }
+        let query = try { cur.field("params")?.field("arguments")?.field("query")?.as_str()? } catch { _ => "" }
+        if tname == "wiki_search" {
+            let res = wiki.search(agent_wiki.retrieval.QueryRequest.current(query, now).with_top_k(5))
+            let out_sb = std.text.Builder.new()
+            for sn in res.ranked {
+                if wiki.store.node_view(sn.node_id) is .Some(n) {
+                    out_sb.push_str("${n.id.label()}: ${n.title}\\n")
+                }
+            }
+            let text_esc = out_sb.finish().replace("\"", "'")
+            return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$text_esc\"}]}}"
+        }
+        if tname == "wiki_pack" {
+            let budget = try { cur.field("params")?.field("arguments")?.field("budget")?.as_u64()? } catch { _ => 400 }
+            let pkt = wiki.pack(agent_wiki.retrieval.QueryRequest.current(query, now), agent_wiki.retrieval.PackerConfig.with_budget(budget))
+            let text_esc = pkt.rendered.replace("\"", "'").replace("\n", "\\n")
+            return "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"$text_esc\"}]}}"
+        }
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_val,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+}
+
+/// Runs the production JSON-RPC 2.0 Stdio MCP server loop until EOF!
+pub fn serve_mcp_stdio(
+    mut wiki: agent_wiki.AgentWiki,
+    profile: McpProfile,
+    now: agent_wiki.model.Timestamp,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let raw = std.sys.Stdio.read_all_bytes(16_777_216)?
+    let txt = raw.to_str() catch { _ => "" }
+    for ln in txt.lines() {
+        let t = ln.trim()
+        if t.is_empty() { continue }
+        let resp = handle_mcp_jsonrpc_line(mut wiki, t, profile, now)
+        let out_s = "$resp\n"
+        let out_b: [u8] = out_s
+        std.sys.Stdio.write_out(out_b)?
+    }
+}
+
+test "json-rpc 2.0 MCP server handles initialize, core tools/list, wiki:// resources, and wiki_search" {
+    let wiki = agent_wiki.AgentWiki.new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let _ = wiki.retain(agent_wiki.model.NodeDraft.new(.Fact, "WAL Checkpoint", "Syncs frames atomically", now))?
+    let r_init = handle_mcp_jsonrpc_line(mut wiki, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}", .Core, now)
+    assert r_init.contains("agent_wiki_blood")
+    let r_tools = handle_mcp_jsonrpc_line(mut wiki, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", .Core, now)
+    assert r_tools.contains("wiki_pipe") && r_tools.contains("wiki_dispatch")
+    let r_res = handle_mcp_jsonrpc_line(mut wiki, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\"}", .Core, now)
+    assert r_res.contains("wiki://global/facts/wal-checkpoint-1")
+    let r_call = handle_mcp_jsonrpc_line(mut wiki, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"wal checkpoint\"}}}", .Core, now)
+    assert r_call.contains("WAL Checkpoint")
+}

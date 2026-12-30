@@ -1,0 +1,323 @@
+namespace agent_wiki.ingest
+
+/// Structured representation extracted from a Markdown / `SKILL.md` / `AGENTS.md` / `OKF` file.
+pub struct ParsedDoc {
+    pub kind: agent_wiki.model.NodeKind
+    pub trust: agent_wiki.model.SourceTrust
+    pub title: str
+    pub digest: str
+    pub body: str
+    pub tags: Vec<str>
+    pub triggers: Vec<str>
+    pub steps: Vec<str>
+    pub prereqs: Vec<str>
+    pub links: Vec<str>
+    pub inline_claims: Vec<(str, agent_wiki.model.ClaimKey)>
+    pub resource_uri: Option<str>
+    pub okf_type: Option<str>
+    pub extra_frontmatter: Map<str, str>
+}
+
+pub fn parse_markdown_doc(rel_path: str, raw: str) -> ParsedDoc {
+    let (fm_str, body) = split_frontmatter(raw)
+    let fm = parse_simple_yaml(fm_str)
+
+    let low_path = std.text.ascii_lower_str(rel_path)
+    let file_name = path_leaf(rel_path)
+    let low_name = std.text.ascii_lower_str(file_name)
+
+    let okf_type: Option<str> = if fm.get_view("type") is .Some(v) {
+        let s = strip_quotes(v)
+        if s.is_empty() { .None } else { .Some(s) }
+    } else { .None }
+    let resource_uri: Option<str> = if fm.get_view("resource") is .Some(v) {
+        let s = strip_quotes(v)
+        if s.is_empty() { .None } else { .Some(s) }
+    } else { .None }
+
+    let kind: agent_wiki.model.NodeKind = if fm.get_view("kind") is .Some(k) {
+        let kl = std.text.ascii_lower_str(strip_quotes(k))
+        if kl == "skill" { .Skill }
+        else if kl == "workflow" { .Workflow }
+        else if kl == "raw" { .RawSource }
+        else if kl == "entity" { .Entity }
+        else if kl == "fact" { .Fact }
+        else { .WikiPage }
+    } else if okf_type is .Some(ot) {
+        let ol = std.text.ascii_lower_str(ot)
+        if ol == "skill" { .Skill }
+        else if ol == "workflow" || ol == "runbook" { .Workflow }
+        else if ol == "entity" || ol == "table" || ol == "dataset" || ol == "service" { .Entity }
+        else if ol == "fact" || ol == "claim" || ol == "metric" { .Fact }
+        else if ol == "raw" || ol == "source" { .RawSource }
+        else { .WikiPage }
+    } else if low_name == "skill.md" || low_path.contains("/skills/") || low_path.starts_with("skills/") {
+        .Skill
+    } else if low_path.contains("/workflows/") || low_path.starts_with("workflows/") {
+        .Workflow
+    } else if low_path.contains("/raw/") || low_path.starts_with("raw/") {
+        .RawSource
+    } else {
+        .WikiPage
+    }
+
+    let trust: agent_wiki.model.SourceTrust = if fm.get_view("trust") is .Some(t) {
+        let tl = std.text.ascii_lower_str(strip_quotes(t))
+        if tl == "verified_test" { .VerifiedTest }
+        else if tl == "human_spec" { .HumanSpec }
+        else if tl == "agent_observed" { .AgentObserved }
+        else if tl == "agent_inferred" { .AgentInferred }
+        else if tl == "unverified" { .Unverified }
+        else { .CuratedWiki }
+    } else if low_name == "agents.md" || low_name == "claude.md" || low_name == "skill.md" || low_name == "readme.md" {
+        .HumanSpec
+    } else {
+        .CuratedWiki
+    }
+
+    let title = if fm.get_view("title") is .Some(t) {
+        strip_quotes(t)
+    } else if fm.get_view("name") is .Some(t) {
+        strip_quotes(t)
+    } else {
+        ""
+    }
+    if title.is_empty() {
+        if extract_first_heading(body) is .Some(h) { title = move h }
+    }
+    if title.is_empty() {
+        title = if low_name == "skill.md" {
+            let par = path_parent_name(rel_path)
+            if par.is_empty() { "skill" } else { par }
+        } else {
+            path_stem(file_name)
+        }
+    }
+
+    let digest = if fm.get_view("description") is .Some(d) {
+        strip_quotes(d)
+    } else if fm.get_view("summary") is .Some(d) {
+        strip_quotes(d)
+    } else {
+        ""
+    }
+    if digest.is_empty() { digest = extract_lead_summary(body) }
+
+    let tags = if fm.get_view("tags") is .Some(tv) { parse_yaml_list(tv) } else { [] }
+    // Add meaningful directory segments as tags.
+    let segs = rel_path.split("/")
+    if segs.len() > 1 {
+        for i in 0..(segs.len() - 1) {
+            let seg = std.text.ascii_lower_str(segs[i].trim())
+            if seg.len() >= 2 && seg != "." && seg != ".." && seg != "docs" && seg != "wiki"
+                && seg != "skills" && seg != "workflows" && seg != "raw" && seg != "src"
+                && !tags.contains(seg)
+            {
+                tags.push(move seg)
+            }
+        }
+    }
+    if tags.len() > 8 { tags.truncate(8) }
+
+    let triggers = if fm.get_view("triggers") is .Some(tv) { parse_yaml_list(tv) } else { [] }
+    if triggers.is_empty() && kind.is_procedural() && !digest.is_empty() {
+        triggers.push(digest.clone())
+    }
+
+    let steps = if fm.get_view("steps") is .Some(sv) { parse_yaml_list(sv) } else { [] }
+    if steps.is_empty() && kind == .Workflow { steps = extract_numbered_steps(body) }
+
+    let prereqs = if fm.get_view("requires") is .Some(rv) { parse_yaml_list(rv) } else { [] }
+    let links = extract_wikilinks(body)
+    let scope = if fm.get_view("scope") is .Some(sv) { strip_quotes(sv) } else { "repo" }
+    let inline_claims = extract_inline_claims(title, scope, body)
+
+    let extra: Map<str, str> = Map.new()
+    let fkeys = fm.keys_view()
+    for i in 0..fkeys.len() {
+        let k = fkeys[i]
+        if k == "kind" || k == "type" || k == "trust" || k == "title" || k == "name"
+            || k == "description" || k == "summary" || k == "tags" || k == "triggers"
+            || k == "steps" || k == "requires" || k == "scope" || k == "resource" || k == "generated"
+        {
+            continue
+        }
+        if fm.get_view(k) is .Some(v) {
+            let clean = strip_quotes(v)
+            if !clean.is_empty() { extra.insert(k.clone(), move clean) }
+        }
+    }
+
+    ParsedDoc {
+        kind, trust, title, digest, body, tags, triggers, steps, prereqs, links,
+        inline_claims, resource_uri, okf_type, extra_frontmatter: extra,
+    }
+}
+
+priv fn split_frontmatter(raw: str) -> (str, str) {
+    if !raw.starts_with("---\n") && !raw.starts_with("---\r\n") {
+        return ("", raw.clone())
+    }
+    let start: u64 = if raw.starts_with("---\r\n") { 5 } else { 4 }
+    if (try raw.find_from("\n---", start)) is .Ok(end_pos) {
+        let fm_v: view str = raw[start..end_pos]
+        let after = end_pos + 4
+        while after < raw.len() && (raw.byte(after) == '\r' || raw.byte(after) == '\n') { after += 1 }
+        let body_v: view str = raw[after..raw.len()]
+        return (std.text.Builder.from_str(fm_v).finish(), std.text.Builder.from_str(body_v).finish())
+    }
+    ("", raw.clone())
+}
+
+priv fn parse_simple_yaml(fm: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for line in fm.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") { continue }
+        if (try t.find(":")) is .Ok(cpos) {
+            let kv: view str = t[0..cpos]
+            let vv: view str = t[(cpos + 1)..t.len()]
+            let k = std.text.ascii_lower_str(std.text.Builder.from_str(kv).finish().trim())
+            let v = std.text.Builder.from_str(vv).finish().trim()
+            if !k.is_empty() { out.insert(move k, move v) }
+        }
+    }
+    out
+}
+
+priv fn strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 {
+        let a = t.byte(0)
+        let b = t.byte(t.len() - 1)
+        if (a == '"' && b == '"') || (a == '\'' && b == '\'') {
+            let v: view str = t[1..(t.len() - 1)]
+            return std.text.Builder.from_str(v).finish().trim()
+        }
+    }
+    t
+}
+
+priv fn parse_yaml_list(raw: str) -> Vec<str> {
+    let t = raw.trim()
+    if t.is_empty() { return [] }
+    if t.starts_with("[") && t.ends_with("]") && t.len() >= 2 {
+        let v: view str = t[1..(t.len() - 1)]
+        t = std.text.Builder.from_str(v).finish()
+    }
+    let out: Vec<str> = []
+    for part in t.split(",") {
+        let clean = strip_quotes(part)
+        if !clean.is_empty() && !out.contains(clean) { out.push(move clean) }
+    }
+    out
+}
+
+priv fn extract_first_heading(body: str) -> Option<str> {
+    for line in body.lines() {
+        let t = line.trim()
+        if t.starts_with("# ") {
+            let v: view str = t[2..t.len()]
+            let h = std.text.Builder.from_str(v).finish().trim()
+            if !h.is_empty() { return .Some(h) }
+        }
+    }
+    .None
+}
+
+priv fn extract_lead_summary(body: str) -> str {
+    for line in body.lines() {
+        let t = line.trim()
+        if t.is_empty() || t.starts_with("#") || t.starts_with("```") { continue }
+        let cut = if t.len() > 220 { t.floor_char_boundary(220) } else { t.len() }
+        let v: view str = t[0..cut]
+        return std.text.Builder.from_str(v).finish()
+    }
+    ""
+}
+
+priv fn extract_numbered_steps(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in body.lines() {
+        let t = line.trim()
+        if t.len() >= 3 && std.text.is_ascii_digit(t.byte(0)) {
+            if (try t.find(". ")) is .Ok(dot) {
+                if dot <= 3 {
+                    let v: view str = t[(dot + 2)..t.len()]
+                    let s = std.text.Builder.from_str(v).finish().trim()
+                    if !s.is_empty() { out.push(move s) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_wikilinks(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < body.len() {
+        let .Ok(st) = try body.find_from("[[", pos) else { break }
+        let .Ok(en) = try body.find_from("]]", st + 2) else { break }
+        let v: view str = body[(st + 2)..en]
+        let raw_t = std.text.Builder.from_str(v).finish().trim()
+        let target = if (try raw_t.find("|")) is .Ok(pipe) {
+            let pv: view str = raw_t[0..pipe]
+            std.text.Builder.from_str(pv).finish().trim()
+        } else {
+            raw_t
+        }
+        if !target.is_empty() && !out.contains(target) { out.push(move target) }
+        pos = en + 2
+    }
+    out
+}
+
+priv fn extract_inline_claims(title: str, scope: str, body: str) -> Vec<(str, agent_wiki.model.ClaimKey)> {
+    let out: Vec<(str, agent_wiki.model.ClaimKey)> = []
+    let sub = std.text.ascii_lower_str(title).replace(" ", "_")
+    for line in body.lines() {
+        let t = line.trim()
+        if t.starts_with("- **") || t.starts_with("* **") {
+            let rest_v: view str = t[4..t.len()]
+            let rest = std.text.Builder.from_str(rest_v).finish()
+            if (try rest.find(":**")) is .Ok(end_k) {
+                let kv: view str = rest[0..end_k]
+                let vv: view str = rest[(end_k + 3)..rest.len()]
+                let k = std.text.ascii_lower_str(std.text.Builder.from_str(kv).finish().trim()).replace(" ", "_")
+                let val = std.text.Builder.from_str(vv).finish().trim()
+                if !k.is_empty() && !val.is_empty() {
+                    out.push((t.clone(), agent_wiki.model.ClaimKey.new(sub, k, scope, val)))
+                }
+            } else if (try rest.find("**:")) is .Ok(end_k2) {
+                let kv: view str = rest[0..end_k2]
+                let vv: view str = rest[(end_k2 + 3)..rest.len()]
+                let k = std.text.ascii_lower_str(std.text.Builder.from_str(kv).finish().trim()).replace(" ", "_")
+                let val = std.text.Builder.from_str(vv).finish().trim()
+                if !k.is_empty() && !val.is_empty() {
+                    out.push((t.clone(), agent_wiki.model.ClaimKey.new(sub, k, scope, val)))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn path_leaf(p: str) -> str {
+    let parts = p.split("/")
+    if parts.is_empty() { p.clone() } else { parts[parts.len() - 1].clone() }
+}
+
+priv fn path_parent_name(p: str) -> str {
+    let parts = p.split("/")
+    if parts.len() >= 2 { parts[parts.len() - 2].clone() } else { "" }
+}
+
+priv fn path_stem(leaf: str) -> str {
+    if (try leaf.find(".")) is .Ok(dot) {
+        let v: view str = leaf[0..dot]
+        std.text.Builder.from_str(v).finish()
+    } else {
+        leaf.clone()
+    }
+}

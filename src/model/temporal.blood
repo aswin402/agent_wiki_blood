@@ -1,0 +1,207 @@
+namespace agent_wiki.model
+
+/// All 13 mutually exclusive, jointly exhaustive Allen Interval Algebra relations
+/// between intervals `A = [a_s, a_e)` and `B = [b_s, b_e)`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum AllenRelation {
+    Before
+    After
+    Meets
+    MetBy
+    Overlaps
+    OverlappedBy
+    Starts
+    StartedBy
+    During
+    Contains
+    Finishes
+    FinishedBy
+    Equals
+}
+
+pub fn AllenRelation.as_str(rel: AllenRelation) -> str {
+    match rel {
+        .Before => "before"
+        .After => "after"
+        .Meets => "meets"
+        .MetBy => "met_by"
+        .Overlaps => "overlaps"
+        .OverlappedBy => "overlapped_by"
+        .Starts => "starts"
+        .StartedBy => "started_by"
+        .During => "during"
+        .Contains => "contains"
+        .Finishes => "finishes"
+        .FinishedBy => "finished_by"
+        .Equals => "equals"
+    }
+}
+
+pub fn AllenRelation.parse_str(raw: str) -> Option<AllenRelation> {
+    let low = std.text.ascii_lower_str(raw.trim())
+    match low {
+        "before" | "<" => .Some(.Before)
+        "after" | ">" => .Some(.After)
+        "meets" | "m" => .Some(.Meets)
+        "met_by" | "metby" | "mi" => .Some(.MetBy)
+        "overlaps" | "o" => .Some(.Overlaps)
+        "overlapped_by" | "overlappedby" | "oi" => .Some(.OverlappedBy)
+        "starts" | "s" => .Some(.Starts)
+        "started_by" | "startedby" | "si" => .Some(.StartedBy)
+        "during" | "d" => .Some(.During)
+        "contains" | "di" => .Some(.Contains)
+        "finishes" | "f" => .Some(.Finishes)
+        "finished_by" | "finishedby" | "fi" => .Some(.FinishedBy)
+        "equals" | "=" | "eq" => .Some(.Equals)
+        _ => .None
+    }
+}
+
+pub fn AllenRelation.inverse(rel: AllenRelation) -> AllenRelation {
+    match rel {
+        .Before => .After
+        .After => .Before
+        .Meets => .MetBy
+        .MetBy => .Meets
+        .Overlaps => .OverlappedBy
+        .OverlappedBy => .Overlaps
+        .Starts => .StartedBy
+        .StartedBy => .Starts
+        .During => .Contains
+        .Contains => .During
+        .Finishes => .FinishedBy
+        .FinishedBy => .Finishes
+        .Equals => .Equals
+    }
+}
+
+pub fn AllenRelation.is_concurrent(rel: AllenRelation) -> bool {
+    !(rel is .Before | .After | .Meets | .MetBy)
+}
+
+/// Pure arithmetic classification of all 13 Allen Interval Algebra relations.
+pub fn allen_relation_endpoints(a_s: u64, a_e: u64, b_s: u64, b_e: u64) -> AllenRelation {
+    if a_s == b_s && a_e == b_e { return .Equals }
+    if a_e < b_s { return .Before }
+    if a_s > b_e { return .After }
+    if a_e == b_s && a_s < b_s { return .Meets }
+    if a_s == b_e && b_s < a_s { return .MetBy }
+    if a_s == b_s {
+        return if a_e < b_e { .Starts } else { .StartedBy }
+    }
+    if a_e == b_e {
+        return if a_s > b_s { .Finishes } else { .FinishedBy }
+    }
+    if a_s < b_s {
+        if a_e < b_e { .Overlaps } else { .Contains }
+    } else if a_e < b_e {
+        .During
+    } else {
+        .OverlappedBy
+    }
+}
+
+/// Temporal lens used when querying the knowledge hypergraph.
+@derive(Copy, Eq, Show)
+pub enum TemporalQuery {
+    Current(Timestamp)
+    PointInTime { valid_at: Timestamp, known_at: Timestamp }
+    AllHistory
+}
+
+pub fn TemporalQuery.reference_time(q: TemporalQuery) -> Timestamp {
+    match q {
+        .Current(now) => now
+        .PointInTime { valid_at, .. } => valid_at
+        .AllHistory => Timestamp.new(std.u64.MAX / 2)
+    }
+}
+
+/// Bi-temporal coordinates tracking real-world validity (`valid_*`) and assertion time (`tx_*`).
+/// Half-open semantics: `[from, to)` where `to == .None` represents `+inf`.
+@derive(Copy, Eq, Show)
+pub struct BiTemporal {
+    pub valid_from: Timestamp
+    pub valid_to: Option<Timestamp> = .None
+    pub tx_from: Timestamp
+    pub tx_to: Option<Timestamp> = .None
+}
+
+pub fn BiTemporal.new(valid_from: Timestamp, tx_from: Timestamp) -> BiTemporal {
+    BiTemporal { valid_from, valid_to: .None, tx_from, tx_to: .None }
+}
+
+pub fn BiTemporal.at(now: Timestamp) -> BiTemporal {
+    BiTemporal.new(now, now)
+}
+
+pub fn BiTemporal.is_valid_at(bt: BiTemporal, valid_at: Timestamp) -> bool {
+    if valid_at.raw < bt.valid_from.raw { return false }
+    match bt.valid_to {
+        .Some(end) => valid_at.raw < end.raw
+        .None => true
+    }
+}
+
+pub fn BiTemporal.is_known_at(bt: BiTemporal, known_at: Timestamp) -> bool {
+    if known_at.raw < bt.tx_from.raw { return false }
+    match bt.tx_to {
+        .Some(end) => known_at.raw < end.raw
+        .None => true
+    }
+}
+
+pub fn BiTemporal.matches(bt: BiTemporal, q: TemporalQuery) -> bool {
+    match q {
+        .Current(now) => bt.is_valid_at(now) && bt.tx_to is .None
+        .PointInTime { valid_at, known_at } => bt.is_valid_at(valid_at) && bt.is_known_at(known_at)
+        .AllHistory => true
+    }
+}
+
+pub fn BiTemporal.valid_overlaps(a: BiTemporal, b: BiTemporal) -> bool {
+    let a_before_b = match a.valid_to {
+        .Some(a_end) => a_end.raw <= b.valid_from.raw
+        .None => false
+    }
+    let b_before_a = match b.valid_to {
+        .Some(b_end) => b_end.raw <= a.valid_from.raw
+        .None => false
+    }
+    !(a_before_b || b_before_a)
+}
+
+pub fn BiTemporal.close_valid(mut bt: BiTemporal, end: Timestamp) {
+    let clamped = if end.raw > bt.valid_from.raw { end.raw } else { bt.valid_from.raw }
+    bt.valid_to = .Some(Timestamp.new(clamped))
+}
+
+pub fn BiTemporal.close_tx(mut bt: BiTemporal, end: Timestamp) {
+    let clamped = if end.raw > bt.tx_from.raw { end.raw } else { bt.tx_from.raw }
+    bt.tx_to = .Some(Timestamp.new(clamped))
+}
+
+pub fn BiTemporal.allen_relation(a: BiTemporal, b: BiTemporal) -> AllenRelation {
+    let a_e = match a.valid_to { .Some(t) => t.raw, .None => std.u64.MAX }
+    let b_e = match b.valid_to { .Some(t) => t.raw, .None => std.u64.MAX }
+    allen_relation_endpoints(a.valid_from.raw, a_e, b.valid_from.raw, b_e)
+}
+
+test "allen 13 relations and inverse symmetry" {
+    assert allen_relation_endpoints(10, 20, 30, 40) == .Before
+    assert allen_relation_endpoints(30, 40, 10, 20) == .After
+    assert allen_relation_endpoints(10, 20, 20, 30) == .Meets
+    assert allen_relation_endpoints(20, 30, 10, 20) == .MetBy
+    assert allen_relation_endpoints(10, 25, 20, 30) == .Overlaps
+    assert allen_relation_endpoints(20, 30, 10, 25) == .OverlappedBy
+    assert allen_relation_endpoints(10, 20, 10, 30) == .Starts
+    assert allen_relation_endpoints(10, 30, 10, 20) == .StartedBy
+    assert allen_relation_endpoints(15, 25, 10, 30) == .During
+    assert allen_relation_endpoints(10, 30, 15, 25) == .Contains
+    assert allen_relation_endpoints(20, 30, 10, 30) == .Finishes
+    assert allen_relation_endpoints(10, 30, 20, 30) == .FinishedBy
+    assert allen_relation_endpoints(10, 30, 10, 30) == .Equals
+    assert AllenRelation.Before.inverse() == .After
+    assert AllenRelation.Overlaps.inverse() == .OverlappedBy
+    assert AllenRelation.During.inverse() == .Contains
+}

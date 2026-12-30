@@ -1,0 +1,140 @@
+namespace agent_wiki.graph
+
+/// Co-access PMI consolidation report (`CoAccessed` associative edges).
+@derive(Copy, Eq, Show)
+pub struct CoAccessReport {
+    pub pairs_considered: u64
+    pub edges_created: u64
+    pub edges_strengthened: u64
+}
+
+/// Asynchronous episode consolidation queue for incremental co-access Hebbian binding.
+pub struct ConsolidationQueue {
+    pub pending_episodes: Vec<agent_wiki.model.EpisodeId>
+    pub processed_count: u64
+}
+
+pub fn ConsolidationQueue.new() -> ConsolidationQueue {
+    ConsolidationQueue { pending_episodes: [], processed_count: 0 }
+}
+
+pub fn ConsolidationQueue.enqueue(mut q: ConsolidationQueue, ep: agent_wiki.model.EpisodeId) {
+    if !q.pending_episodes.contains(ep) {
+        q.pending_episodes.push(ep)
+    }
+}
+
+/// Mines PMI-weighted `CoAccessed` associative hyperedges from episodes where pairs of active
+/// nodes repeatedly co-occur in `useful_nodes` (or `retrieved_nodes` on successful episodes).
+pub fn mine_co_access_edges(
+    mut store: HypergraphStore,
+    min_co_count: u64,
+    min_pmi: f64,
+    now: agent_wiki.model.Timestamp,
+) -> CoAccessReport {
+    let total_eps = store.episodes.len()
+    if total_eps < 2 {
+        return CoAccessReport { pairs_considered: 0, edges_created: 0, edges_strengthened: 0 }
+    }
+    let node_freq: Map<u64, u64> = Map.new()
+    let pair_freq: Map<u64, u64> = Map.new()
+    let pair_a: Map<u64, u64> = Map.new()
+    let pair_b: Map<u64, u64> = Map.new()
+
+    for ep in store.episodes {
+        let ids: Vec<u64> = []
+        if !ep.useful_nodes.is_empty() {
+            for nid in ep.useful_nodes {
+                if !ids.contains(nid.raw) { ids.push(nid.raw) }
+            }
+        } else if ep.outcome == .Success {
+            let cap = if ep.retrieved_nodes.len() > 6 { 6 } else { ep.retrieved_nodes.len() }
+            for i in 0..cap {
+                let raw = ep.retrieved_nodes[i].raw
+                if !ids.contains(raw) { ids.push(raw) }
+            }
+        }
+        ids.sort()
+        for a in ids {
+            let cur = node_freq.lookup(a) ?? 0
+            node_freq.insert(a, cur + 1)
+        }
+        for i in 0..ids.len() {
+            for j in (i + 1)..ids.len() {
+                let a = ids[i]
+                let b = ids[j]
+                let key = (a << 32) | (b & 0xFFFF_FFFF)
+                let cur = pair_freq.lookup(key) ?? 0
+                if cur == 0 {
+                    pair_a.insert(key, a)
+                    pair_b.insert(key, b)
+                }
+                pair_freq.insert(key, cur + 1)
+            }
+        }
+    }
+
+    let n_f = total_eps.to_f64()
+    let keys = pair_freq.keys_view()
+    let key_list: Vec<u64> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { key_list.push(keys[i]) }
+    key_list.sort()
+
+    let considered: u64 = 0
+    let created: u64 = 0
+    let strengthened: u64 = 0
+
+    for k in key_list {
+        let c_ab = pair_freq.lookup(k) ?? 0
+        if c_ab < min_co_count { continue }
+        considered += 1
+        let a = pair_a.lookup(k) ?? 0
+        let b = pair_b.lookup(k) ?? 0
+        let c_a = (node_freq.lookup(a) ?? 1).to_f64()
+        let c_b = (node_freq.lookup(b) ?? 1).to_f64()
+        let p_ab = c_ab.to_f64() / n_f
+        let p_a = c_a / n_f
+        let p_b = c_b / n_f
+        let pmi = std.f64.ln(std.f64.max(p_ab / std.f64.max(p_a * p_b, 1.0e-12), 1.0e-12))
+        if pmi < min_pmi { continue }
+
+        let na = agent_wiki.model.NodeId.new(a)
+        let nb = agent_wiki.model.NodeId.new(b)
+        if !store.has_node(na) || !store.has_node(nb) { continue }
+
+        // Check if a CoAccessed edge already connects na and nb.
+        let existing_eid: Option<agent_wiki.model.EdgeId> = .None
+        if store.incident_edges_view(na) is .Some(inc) {
+            for i in 0..inc.len() {
+                if store.edge_view(inc[i]) is .Some(e) {
+                    if e.kind == .CoAccessed && e.connects(nb) {
+                        existing_eid = .Some(e.id)
+                        break
+                    }
+                }
+            }
+        }
+        let weight = std.f64.clamp(0.4 + 0.35 * pmi, 0.35, 1.8)
+        if existing_eid is .Some(eid) {
+            let _ = store.with_edge_mut(eid) { mut e =>
+                e.hebbian_weight = std.f64.clamp(e.hebbian_weight + 0.15, 0.15, 3.0)
+                if weight > e.base_weight { e.base_weight = weight }
+            }
+            strengthened += 1
+        } else {
+            let _ = try store.add_hyperedge(
+                .CoAccessed,
+                "co_accessed",
+                [
+                    agent_wiki.model.Participant.new(na, .Context),
+                    agent_wiki.model.Participant.new(nb, .Context),
+                ],
+                weight,
+                agent_wiki.model.Opinion.default_observed(),
+                agent_wiki.model.BiTemporal.at(now),
+            )
+            created += 1
+        }
+    }
+    CoAccessReport { pairs_considered: considered, edges_created: created, edges_strengthened: strengthened }
+}

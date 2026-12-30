@@ -1,0 +1,21 @@
+namespace agent_wiki
+
+/// Error type for AgentWiki operations.
+@derive(Eq, Show)
+pub enum WikiError {
+    NodeNotFound(u64)
+    EdgeNotFound(u64)
+    InvalidInput(str)
+    Parse(str)
+    Io(str)
+}
+
+pub fn WikiError.message(e: WikiError) -> str {
+    match e {
+        .NodeNotFound(id) => "node not found: n$id"
+        .EdgeNotFound(id) => "hyperedge not found: e$id"
+        .InvalidInput(msg) => "invalid input: $msg"
+        .Parse(msg) => "parse error: $msg"
+        .Io(msg) => "i/o error: $msg"
+    }
+}

@@ -1,0 +1,71 @@
+namespace agent_wiki.evolve
+
+/// Privacy & secret redaction configuration applied before writing transcripts to memory.
+@derive(Copy, Eq, Show)
+pub struct PrivacyConfig {
+    pub redact_secrets: bool
+    pub redact_emails: bool
+}
+
+pub fn PrivacyConfig.default_new() -> PrivacyConfig {
+    PrivacyConfig { redact_secrets: true, redact_emails: false }
+}
+
+@derive(Eq, Show)
+pub struct PrivacyReport {
+    pub cleaned: str
+    pub redactions: u64
+}
+
+/// Deterministic zero-regex secret sanitizer (`sk-...`, `ghp_...`, `AKIA...`, Bearer tokens, private keys).
+pub fn sanitize_for_memory(raw: str, cfg: PrivacyConfig) -> PrivacyReport {
+    if !cfg.redact_secrets && !cfg.redact_emails {
+        return PrivacyReport { cleaned: raw.clone(), redactions: 0 }
+    }
+    if raw.contains("-----BEGIN") && raw.contains("PRIVATE KEY-----") {
+        return PrivacyReport { cleaned: "[REDACTED_PRIVATE_KEY]", redactions: 1 }
+    }
+    let out = std.text.Builder.with_capacity(raw.len())
+    let redactions: u64 = 0
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && !std.text.is_ascii_space(raw.byte(i)) { i += 1 }
+        let tok: view str = raw[start..i]
+        let redacted = false
+        if cfg.redact_secrets && is_secret_token(tok) {
+            out.push_str("[REDACTED_SECRET]")
+            redactions += 1
+            redacted = true
+        } else if cfg.redact_emails && is_email_token(tok) {
+            out.push_str("[REDACTED_EMAIL]")
+            redactions += 1
+            redacted = true
+        }
+        if !redacted { out.push_str(tok) }
+        while i < n && std.text.is_ascii_space(raw.byte(i)) {
+            out.push_byte(raw.byte(i))
+            i += 1
+        }
+    }
+    PrivacyReport { cleaned: out.finish(), redactions }
+}
+
+priv fn is_secret_token(tok: str) -> bool {
+    if tok.len() < 16 { return false }
+    tok.starts_with("sk-") || tok.starts_with("ghp_") || tok.starts_with("gho_")
+        || tok.starts_with("AKIA") || tok.starts_with("xoxb-") || tok.starts_with("xoxp-")
+        || tok.starts_with("AIza") || tok.starts_with("glpat-")
+}
+
+priv fn is_email_token(tok: str) -> bool {
+    if (try tok.find("@")) is .Ok(at) {
+        if at >= 1 && at + 3 < tok.len() {
+            if (try tok.find_from(".", at + 1)) is .Ok(dot) {
+                return dot > at + 1 && dot + 1 < tok.len()
+            }
+        }
+    }
+    false
+}

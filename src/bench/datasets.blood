@@ -1,0 +1,593 @@
+namespace agent_wiki.bench
+
+pub struct MultiHopCase {
+    pub query: str
+    pub tags: Vec<str>
+    pub expected: Vec<agent_wiki.model.NodeId>
+    pub hops: u64
+    pub forbidden: Vec<agent_wiki.model.NodeId>
+}
+
+pub struct MultiHopDataset {
+    pub wiki: agent_wiki.AgentWiki
+    pub now: agent_wiki.model.Timestamp
+    pub cases: Vec<MultiHopCase>
+}
+
+/// Exact Track 1 dataset matching `agent_wiki_rs::bench::datasets::build_multihop_dataset` 1:1.
+pub fn build_multihop_dataset() -> MultiHopDataset {
+    let wiki = agent_wiki.AgentWiki.new()
+    let t0 = agent_wiki.model.Timestamp.new(100)
+    let t1 = agent_wiki.model.Timestamp.new(200)
+    let now = agent_wiki.model.Timestamp.new(300)
+
+    let hub_prod = (wiki.retain(
+        agent_wiki.model.NodeDraft.new(.Entity, "Production Cluster", "Shared production environment hub", t0).with_tags(["prod"]),
+    ) catch { _ => return MultiHopDataset { wiki, now, cases: [] } }).node_id
+    let hub_rust = (wiki.retain(
+        agent_wiki.model.NodeDraft.new(.Entity, "Rust Workspace", "Core Rust monorepo", t0).with_tags(["rust"]),
+    ) catch { _ => return MultiHopDataset { wiki, now, cases: [] } }).node_id
+    let hub_linux = (wiki.retain(
+        agent_wiki.model.NodeDraft.new(.Entity, "Linux Runtime", "Containerized Linux host", t0).with_tags(["linux"]),
+    ) catch { _ => return MultiHopDataset { wiki, now, cases: [] } }).node_id
+    let hub_api = (wiki.retain(
+        agent_wiki.model.NodeDraft.new(.Entity, "Core API", "Internal service gateway", t0).with_tags(["api"]),
+    ) catch { _ => return MultiHopDataset { wiki, now, cases: [] } }).node_id
+    let hubs: Vec<agent_wiki.model.NodeId> = [hub_prod, hub_rust, hub_linux, hub_api]
+
+    for i in 0..60u64 {
+        let kind: agent_wiki.model.NodeKind = if i % 3 == 0 { .WikiPage } else { .Fact }
+        if (try wiki.retain(
+            agent_wiki.model.NodeDraft.new(
+                kind,
+                "Operational Note #$i",
+                "Routine telemetry checkpoint $i for cluster maintenance and logging metrics.",
+                t0,
+            ).with_tags(["ops", "telemetry"]),
+        )) is .Ok(out) {
+            let hub = hubs[i % hubs.len()]
+            let _ = try wiki.link(
+                .WikiLink,
+                "hub_ref",
+                [
+                    agent_wiki.model.Participant.new(out.node_id, .Member),
+                    agent_wiki.model.Participant.new(hub, .Context),
+                ],
+                1.0,
+                t0,
+            )
+        }
+    }
+
+    let cases: Vec<MultiHopCase> = []
+    let scenarios: Vec<(str, str, str, str, str, str, str)> = [
+        ("ERR_WAL_CHECKPOINT_STALL", "LedgerStorageEngine", "WriteAheadLogCompactionPolicy", "Run vacuum_wal_reclaim procedure with exclusive checkpoint lock", "Getting ERR_WAL_CHECKPOINT_STALL during burst writes", "storage", "wal"),
+        ("SIGBUS_MMAP_TRUNCATE", "ZeroCopyTensorCache", "ShmSegmentGuard", "Execute remap_shared_arena with preallocated fallocate extents", "Worker crashed with SIGBUS_MMAP_TRUNCATE on startup", "memory", "cache"),
+        ("TLS_HANDSHAKE_ALPN_MISMATCH", "EdgeIngressProxy", "Http3QuicNegotiator", "Apply force_h2_fallback_cipher_suite playbook", "Clients seeing TLS_HANDSHAKE_ALPN_MISMATCH intermittently", "network", "tls"),
+        ("DEADLOCK_LOCK_ORDER_77", "SchedulerQueueBroker", "PartitionLeaseCoordinator", "Invoke drain_lease_epoch_barrier protocol", "Hit DEADLOCK_LOCK_ORDER_77 under heavy fanout", "concurrency", "scheduler"),
+        ("OOM_ARENA_FRAGMENTATION_9", "VectorIndexBuilder", "SlabAllocatorPool", "Switch to jemalloc_decay_purge_tuning runbook", "Container killed by OOM_ARENA_FRAGMENTATION_9 after indexing", "perf", "allocator"),
+        ("GRPC_RST_STREAM_GOAWAY", "InferenceRouterMesh", "KeepalivePingWindow", "Configure grpc_max_connection_age_jitter script", "Upstream drops with GRPC_RST_STREAM_GOAWAY every 5 minutes", "rpc", "mesh"),
+        ("KAFKA_REBALANCE_STORM_412", "AuditEventIngestor", "CooperativeStickyAssignor", "Run static_group_membership_pinning workflow", "Consumer lag spikes from KAFKA_REBALANCE_STORM_412", "streaming", "events"),
+        ("SQLITE_BUSY_SNAPSHOT_517", "LocalAgentMemoryDb", "ImmediateTransactionWrapper", "Apply begin_immediate_retry_backoff pattern", "Concurrent writers failing with SQLITE_BUSY_SNAPSHOT_517", "db", "sqlite"),
+        ("CUDA_ILLEGAL_WARP_SYNC", "FlashAttentionKernel", "SharedMemoryBankPadding", "Launch warp_ballot_mask_verifier diagnostic", "Kernel aborting with CUDA_ILLEGAL_WARP_SYNC on Ampere", "gpu", "kernels"),
+        ("DNS_NXDOMAIN_NEGATIVE_TTL", "ServiceDiscoverySidecar", "CoreDnsCacheOverride", "Execute ndots_searchpath_flatten remediation", "Pods throw DNS_NXDOMAIN_NEGATIVE_TTL right after rollout", "k8s", "dns"),
+    ]
+
+    for idx in 0..scenarios.len() {
+        let sc = scenarios[idx]
+        let symptom = sc.0
+        let comp = sc.1
+        let bridge = sc.2
+        let skill_body = sc.3
+        let query = sc.4
+        let tag1 = sc.5
+        let tag2 = sc.6
+
+        let n_sym = (wiki.retain(agent_wiki.model.NodeDraft.new(.Fact, "Symptom $symptom", "Error signature $symptom observed in logs.", t0).with_tags([tag1.clone()])) catch { _ => continue }).node_id
+        let n_comp = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, comp.clone(), "Internal subsystem $comp.", t0).with_tags([tag1.clone()])) catch { _ => continue }).node_id
+        let n_bridge = (wiki.retain(agent_wiki.model.NodeDraft.new(.WikiPage, bridge.clone(), "Architectural invariant governing $bridge.", t0).with_tags([tag2.clone()])) catch { _ => continue }).node_id
+        let n_skill = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Skill, "Recovery Playbook #$idx", skill_body.clone(), t0)
+                .with_digest(skill_body.clone())
+                .with_tags([tag2.clone()])
+                .with_trust(.VerifiedTest, 0.95),
+        ) catch { _ => continue }).node_id
+
+        let _ = try wiki.link(.FactRelation, "symptom_of", [agent_wiki.model.Participant.new(n_sym, .Subject), agent_wiki.model.Participant.new(n_comp, .Object)], 1.2, t0)
+        let _ = try wiki.link(.WikiLink, "governed_by", [agent_wiki.model.Participant.new(n_comp, .Subject), agent_wiki.model.Participant.new(n_bridge, .Object)], 1.2, t0)
+        let _ = try wiki.link(.SkillAppliesTo, "remediates", [agent_wiki.model.Participant.new(n_bridge, .Context), agent_wiki.model.Participant.new(n_skill, .Procedure)], 1.35, t0)
+        let hub = hubs[idx % hubs.len()]
+        let _ = try wiki.link(.WikiLink, "runs_on", [agent_wiki.model.Participant.new(n_comp, .Member), agent_wiki.model.Participant.new(hub, .Context)], 0.9, t0)
+
+        cases.push(MultiHopCase { query: query.clone(), tags: [tag1.clone()], expected: [n_skill, n_bridge], hops: 3, forbidden: [hub] })
+    }
+
+    let nary_specs: Vec<(str, str, str, str, str)> = [
+        ("ARM64", "MuslStaticLink", "OpenSslVendored", "Cross-compile with rustls_ring_pure_target profile", "Building ARM64 with MuslStaticLink and OpenSslVendored"),
+        ("BlueGreenCanary", "SchemaDropColumn", "ZeroDowntimeSLA", "Execute expand_contract_dual_write_migration protocol", "Need BlueGreenCanary SchemaDropColumn under ZeroDowntimeSLA"),
+        ("AirGappedRunner", "CargoVendorTarball", "OfflineClippyGate", "Run frozen_registry_checksum_mirror verification", "Running AirGappedRunner CargoVendorTarball with OfflineClippyGate"),
+        ("MultiTenantSso", "PkceRotation", "ShortLivedJwt", "Apply jwks_dual_kid_grace_window procedure", "Configuring MultiTenantSso PkceRotation with ShortLivedJwt"),
+    ]
+    for idx in 0..nary_specs.len() {
+        let sp = nary_specs[idx]
+        let e1 = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, sp.0.clone(), sp.0.clone(), t0)) catch { _ => continue }).node_id
+        let e2 = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, sp.1.clone(), sp.1.clone(), t0)) catch { _ => continue }).node_id
+        let e3 = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, sp.2.clone(), sp.2.clone(), t0)) catch { _ => continue }).node_id
+        let sk = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Skill, "Conditional N-ary Procedure #$idx", sp.3.clone(), t0)
+                .with_digest(sp.3.clone())
+                .with_trust(.VerifiedTest, 0.95),
+        ) catch { _ => continue }).node_id
+        let _ = try wiki.link(.SkillAppliesTo, "nary_condition", [
+            agent_wiki.model.Participant.new(e1, .Precondition),
+            agent_wiki.model.Participant.new(e2, .Precondition),
+            agent_wiki.model.Participant.new(e3, .Precondition),
+            agent_wiki.model.Participant.new(sk, .Procedure),
+        ], 1.4, t0)
+        cases.push(MultiHopCase { query: sp.4.clone(), tags: [], expected: [sk], hops: 2, forbidden: [] })
+    }
+
+    let fwd_specs: Vec<(str, str, str, str)> = [
+        ("deploy", "cli_tool", "legacy_ship_v1.sh", "Use aurora_rollout_ctl --atomic --verify-canary"),
+        ("metrics", "collector", "graphite_udp_daemon", "Emit OTLP spans to otel_collector_grpc_sink"),
+        ("secrets", "vault_cli", "plaintext_env_sync", "Fetch ephemeral leases via kms_envelope_agent"),
+        ("ci", "linter", "flake8_legacy_hook", "Run ruff_workspace_check --fix-only=false"),
+    ]
+    for sp in fwd_specs {
+        let sub = sp.0
+        let pred = sp.1
+        let old_tool = sp.2
+        let new_inst = sp.3
+        let old_id = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Fact, "Old $sub command: $old_tool", "Run $old_tool for $sub.", t0)
+                .with_trust(.HumanSpec, 0.92)
+                .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", old_tool)),
+        ) catch { _ => continue }).node_id
+        let new_id = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Fact, "Current $sub standard", new_inst.clone(), t1)
+                .with_trust(.HumanSpec, 0.95)
+                .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", new_inst)),
+        ) catch { _ => continue }).node_id
+        cases.push(MultiHopCase { query: "how do we run $old_tool", tags: [sub.clone()], expected: [new_id], hops: 1, forbidden: [old_id] })
+    }
+
+    MultiHopDataset { wiki, now, cases }
+}
+
+pub struct TemporalCase {
+    pub query: str
+    pub temporal: agent_wiki.model.TemporalQuery
+    pub expected_top: agent_wiki.model.NodeId
+    pub forbidden: Vec<agent_wiki.model.NodeId>
+    pub expect_conflict_alert: bool
+    pub is_historical: bool
+}
+
+pub struct TemporalDataset {
+    pub wiki: agent_wiki.AgentWiki
+    pub cases: Vec<TemporalCase>
+}
+
+/// Exact Track 2 dataset matching `agent_wiki_rs::bench::datasets::build_temporal_dataset` 1:1.
+pub fn build_temporal_dataset() -> TemporalDataset {
+    let wiki = agent_wiki.AgentWiki.new()
+    let cases: Vec<TemporalCase> = []
+    let chains: Vec<(str, str, str, str, str)> = [
+        ("billing", "database", "mysql57_single", "postgres15_primary", "cockroachdb_multi_region"),
+        ("auth", "token_format", "opaque_cookie_v1", "jwt_rs256_stateless", "paseto_v4_local"),
+        ("search", "engine", "elastic_cluster_7", "meilisearch_embedded", "tantivy_hybrid_rust"),
+        ("frontend", "bundler", "webpack5_babel", "vite5_esbuild", "rolldown_oxc_native"),
+        ("queue", "broker", "rabbitmq_classic", "redis_streams_v7", "nats_jetstream_raft"),
+    ]
+    for c in chains {
+        let sub = c.0
+        let pred = c.1
+        let v1 = c.2
+        let v2 = c.3
+        let v3 = c.4
+        let id1 = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred configuration", "The $sub service uses $v1 as its $pred.", agent_wiki.model.Timestamp.new(100))
+                .with_trust(.HumanSpec, 0.94)
+                .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", v1)),
+        ) catch { _ => continue }).node_id
+        let id2 = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred configuration", "The $sub service uses $v2 as its $pred.", agent_wiki.model.Timestamp.new(200))
+                .with_trust(.HumanSpec, 0.94)
+                .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", v2)),
+        ) catch { _ => continue }).node_id
+        let id3 = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred configuration", "The $sub service uses $v3 as its $pred.", agent_wiki.model.Timestamp.new(300))
+                .with_trust(.HumanSpec, 0.95)
+                .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", v3)),
+        ) catch { _ => continue }).node_id
+
+        let q = "what $pred does $sub service use"
+        cases.push(TemporalCase { query: q.clone(), temporal: .Current(agent_wiki.model.Timestamp.new(350)), expected_top: id3, forbidden: [id1, id2], expect_conflict_alert: false, is_historical: false })
+        cases.push(TemporalCase { query: q.clone(), temporal: .PointInTime { valid_at: agent_wiki.model.Timestamp.new(150), known_at: agent_wiki.model.Timestamp.new(350) }, expected_top: id1, forbidden: [id2, id3], expect_conflict_alert: false, is_historical: true })
+        cases.push(TemporalCase { query: q, temporal: .PointInTime { valid_at: agent_wiki.model.Timestamp.new(250), known_at: agent_wiki.model.Timestamp.new(350) }, expected_top: id2, forbidden: [id1, id3], expect_conflict_alert: false, is_historical: true })
+    }
+
+    let poisons: Vec<(str, str, str, str)> = [
+        ("payments", "timeout_ms", "5000ms_verified", "99999ms_rumor_guess"),
+        ("compiler", "edition", "rust_2024_verified", "rust_2018_outdated_guess"),
+        ("sandbox", "network", "egress_denied_verified", "egress_open_rumor"),
+    ]
+    for p in poisons {
+        let sub = p.0
+        let pred = p.1
+        let truth = p.2
+        let rumor = p.3
+        let tid = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred verified", "Verified test proves $sub $pred is $truth.", agent_wiki.model.Timestamp.new(100))
+                .with_trust(.VerifiedTest, 0.98)
+                .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", truth)),
+        ) catch { _ => continue }).node_id
+        let rid = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred rumor", "Unverified note says $sub $pred might be $rumor.", agent_wiki.model.Timestamp.new(250))
+                .with_trust(.Unverified, 0.70)
+                .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", rumor)),
+        ) catch { _ => continue }).node_id
+        cases.push(TemporalCase { query: "what is $sub $pred", temporal: .Current(agent_wiki.model.Timestamp.new(350)), expected_top: tid, forbidden: [rid], expect_conflict_alert: false, is_historical: false })
+    }
+
+    let conflicts: Vec<(str, str, str, str)> = [
+        ("rate_limiter", "window_sec", "60s_sliding", "120s_fixed"),
+        ("backup", "region", "us_east_1", "eu_central_1"),
+    ]
+    for cf in conflicts {
+        let sub = cf.0
+        let pred = cf.1
+        let va = cf.2
+        let vb = cf.3
+        let ida = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred report A", "Agent observed $sub $pred configured as $va.", agent_wiki.model.Timestamp.new(200))
+                .with_trust(.AgentObserved, 0.82)
+                .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", va)),
+        ) catch { _ => continue }).node_id
+        let _ = try wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Fact, "$sub $pred report B", "Agent observed $sub $pred configured as $vb.", agent_wiki.model.Timestamp.new(200))
+                .with_trust(.AgentObserved, 0.82)
+                .with_claim(agent_wiki.model.ClaimKey.new(sub, pred, "prod", vb)),
+        )
+        cases.push(TemporalCase { query: "what is $sub $pred", temporal: .Current(agent_wiki.model.Timestamp.new(350)), expected_top: ida, forbidden: [], expect_conflict_alert: true, is_historical: false })
+    }
+
+    TemporalDataset { wiki, cases }
+}
+
+pub struct PackingCase {
+    pub query: str
+    pub tags: Vec<str>
+    pub budget: u64
+    pub required_aspects: Vec<Vec<agent_wiki.model.NodeId>>
+    pub duplicate_cluster: Vec<agent_wiki.model.NodeId>
+}
+
+pub struct PackingDataset {
+    pub wiki: agent_wiki.AgentWiki
+    pub now: agent_wiki.model.Timestamp
+    pub cases: Vec<PackingCase>
+}
+
+priv fn repeat_str(s: str, n: u64) -> str {
+    let b = std.text.Builder.with_capacity(s.len() * n)
+    for _ in 0..n { b.push_str(s) }
+    b.finish()
+}
+
+/// Exact Track 3 dataset matching `agent_wiki_rs::bench::datasets::build_packing_dataset` 1:1.
+pub fn build_packing_dataset() -> PackingDataset {
+    let wiki = agent_wiki.AgentWiki.new()
+    let now = agent_wiki.model.Timestamp.new(500)
+    let cases: Vec<PackingCase> = []
+    let filler_wiki = repeat_str("Detailed architectural background, historical trade-offs, capacity calculations, and operational runbooks covering edge cases across staging and production clusters. ", 12)
+    let filler_skill = repeat_str("Step-by-step verbose CLI flags, fallback commands, rollback scripts, log inspection templates, and post-mortem checklist items for production operators. ", 13)
+
+    let domains: Vec<(str, str, str, str, str)> = [
+        ("postgres_failover", "PostgreSQL primary failover architecture and Patroni quorum mechanics", "Minimum synchronous standby quorum must remain >= 2 before promoting replica.", "Failover Runbook: drain connections, verify LSN lag == 0, pause Patroni autofailover, run patronictl switchover, validate read/write probes, resume autofailover.", "Prerequisite: etcd consensus cluster health check must report zero leader elections in last 5m."),
+        ("rust_ffi_safety", "Rust FFI boundary architecture for C ABI plugins and arena ownership", "Every extern C boundary must catch unwinds and validate non-null pointers before dereferencing.", "FFI Binding Skill: wrap raw pointers in RAII Drop guard, isolate unsafe inside single soundness module, add SAFETY comments, verify under Miri and ASAN.", "Prerequisite: ABI struct layout must carry #[repr(C)] and explicit fixed-width integers."),
+        ("k8s_zero_downtime", "Kubernetes zero-downtime rolling deployment architecture and PodDisruptionBudgets", "PreStop sleep hook of 15s is mandatory so kube-proxy iptables drain before SIGTERM.", "Rollout Skill: check PDB headroom, verify readinessProbe path, set maxUnavailable=0, apply canary 10%, monitor p99 error budget, complete rollout.", "Prerequisite: terminationGracePeriodSeconds must exceed PreStop sleep plus max in-flight request latency."),
+        ("sqlite_wal_tuning", "SQLite WAL concurrency architecture for embedded high-throughput agent stores", "Set busy_timeout=5000ms and synchronous=NORMAL for safe concurrent WAL readers.", "WAL Optimization Skill: enable journal_mode=WAL, configure wal_autocheckpoint=1000, batch writes in BEGIN IMMEDIATE transactions, monitor shm growth.", "Prerequisite: database file must reside on local POSIX filesystem supporting shared memory locks."),
+        ("oauth_pkce_rotation", "OAuth 2.1 PKCE signing key rotation and JWKS caching architecture", "Publish new kid in JWKS endpoint at least 24h before signing tokens with the new key.", "Key Rotation Skill: generate Ed25519 keypair, append public key to JWKS, wait cache TTL, flip active signer kid, monitor 401 rate, retire old key after token max TTL.", "Prerequisite: downstream resource servers must refresh JWKS automatically on unknown kid cache miss."),
+        ("gpu_kernel_profiling", "CUDA kernel occupancy and memory coalescing optimization architecture", "Warp memory transactions must stay 128-byte aligned to avoid uncoalesced global replays.", "Kernel Profiling Skill: capture Nsight Compute roofline, inspect L2 hit rate and shared bank conflicts, tune register cap via launch_bounds, benchmark across batch sizes.", "Prerequisite: lock GPU clocks and warm up 5 iterations before recording microsecond timings."),
+    ]
+
+    let budgets: [u64; 3] = [260, 400, 580]
+    for d in domains {
+        let tag = d.0
+        let wiki_sum = d.1
+        let fact_core = d.2
+        let skill_dig = d.3
+        let prereq_txt = d.4
+        let wiki_id = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.WikiPage, "Wiki: $tag", "$wiki_sum.\n\n$filler_wiki", now)
+                .with_digest(wiki_sum.clone())
+                .with_tags([tag.clone()]),
+        ) catch { _ => continue }).node_id
+
+        let dup_cluster: Vec<agent_wiki.model.NodeId> = []
+        for dup_idx in 0..6u64 {
+            let trust: agent_wiki.model.SourceTrust = if dup_idx == 0 { .VerifiedTest } else { .AgentObserved }
+            let fid = (wiki.retain(
+                agent_wiki.model.NodeDraft.new(.Fact, "Invariant $tag (#$dup_idx)", "$fact_core Note copy #$dup_idx for $tag operations compliance and review.", now)
+                    .with_digest(fact_core.clone())
+                    .with_tags([tag.clone()])
+                    .with_trust(trust, 0.90),
+            ) catch { _ => continue }).node_id
+            dup_cluster.push(fid)
+        }
+
+        let clean_tag = tag.replace("_", " ")
+        let skill_id = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Skill, "Skill: $tag", "$skill_dig\n\n$filler_skill", now)
+                .with_digest(skill_dig.clone())
+                .with_tags([tag.clone()])
+                .with_triggers([clean_tag.clone()])
+                .with_trust(.VerifiedTest, 0.95),
+        ) catch { _ => continue }).node_id
+
+        let prereq_id = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Fact, "Prerequisite for $tag", prereq_txt.clone(), now)
+                .with_digest(prereq_txt.clone())
+                .with_tags([tag.clone()])
+                .with_trust(.HumanSpec, 0.94),
+        ) catch { _ => continue }).node_id
+
+        let _ = try wiki.link(.SkillRequires, "requires", [agent_wiki.model.Participant.new(skill_id, .Procedure), agent_wiki.model.Participant.new(prereq_id, .Precondition)], 1.35, now)
+        let _ = try wiki.link(.SkillAppliesTo, "applies_to", [agent_wiki.model.Participant.new(skill_id, .Procedure), agent_wiki.model.Participant.new(wiki_id, .Context)], 1.2, now)
+
+        for b in budgets {
+            cases.push(PackingCase {
+                query: "guide, constraints, and procedure for $clean_tag",
+                tags: [tag.clone()],
+                budget: b,
+                required_aspects: [[wiki_id], dup_cluster.clone(), [skill_id], [prereq_id]],
+                duplicate_cluster: dup_cluster.clone(),
+            })
+        }
+    }
+
+    PackingDataset { wiki, now, cases }
+}
+
+pub struct BanditDomain {
+    pub domain: str
+    pub query: str
+    pub trap_skill: agent_wiki.model.NodeId
+    pub drifting_skill: agent_wiki.model.NodeId
+    pub resilient_skill: agent_wiki.model.NodeId
+}
+
+pub struct BanditDataset {
+    pub wiki: agent_wiki.AgentWiki
+    pub domains: Vec<BanditDomain>
+}
+
+pub fn build_bandit_dataset() -> BanditDataset {
+    let wiki = agent_wiki.AgentWiki.new()
+    let t0 = agent_wiki.model.Timestamp.new(100)
+    let specs: Vec<(str, str, str, str, str)> = [
+        ("deploy", "deploy production release canary", "Deploy Production Release Canary Legacy Fast Script", "Deploy Production Release Canary Standard v2", "Zero-Downtime Progressive Rollout Controller"),
+        ("db_migrate", "migrate database schema safely", "Migrate Database Schema Safely Quick Alter", "Migrate Database Schema Safely Online Lock", "Expand-Contract Dual-Write Schema Evolution"),
+        ("perf_debug", "debug latency spike bottleneck", "Debug Latency Spike Bottleneck Grepping Logs", "Debug Latency Spike Bottleneck Trace Sampling", "Continuous Flamegraph & Lock Contention Profiler"),
+    ]
+    let domains: Vec<BanditDomain> = []
+    for sp in specs {
+        let tag = sp.0
+        let query = sp.1
+        let trap = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Skill, sp.2.clone(), "Execute $query immediately using direct legacy commands.", t0)
+                .with_tags([tag.clone()])
+                .with_triggers([query.clone()])
+                .with_trust(.AgentObserved, 0.85),
+        ) catch { _ => continue }).node_id
+        let drift = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Skill, sp.3.clone(), "Standard workflow to $query with automated validation hooks.", t0)
+                .with_tags([tag.clone()])
+                .with_triggers([query.clone()])
+                .with_trust(.AgentObserved, 0.85),
+        ) catch { _ => continue }).node_id
+        let gem = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Skill, sp.4.clone(), "Verified resilient operational runbook for $tag stability and safety.", t0)
+                .with_tags([tag.clone()])
+                .with_triggers([tag.clone()])
+                .with_trust(.CuratedWiki, 0.85),
+        ) catch { _ => continue }).node_id
+        let dom_ent = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Entity, "Domain: $tag", "Operational domain for $query", t0).with_tags([tag.clone()]),
+        ) catch { _ => continue }).node_id
+        let sks: [agent_wiki.model.NodeId; 3] = [trap, drift, gem]
+        for sk in sks {
+            let _ = try wiki.link(.SkillAppliesTo, "domain_skill", [agent_wiki.model.Participant.new(dom_ent, .Context), agent_wiki.model.Participant.new(sk, .Procedure)], 1.1, t0)
+        }
+        domains.push(BanditDomain { domain: tag.clone(), query: query.clone(), trap_skill: trap, drifting_skill: drift, resilient_skill: gem })
+    }
+    BanditDataset { wiki, domains }
+}
+
+pub struct SelfImproveDataset {
+    pub wiki: agent_wiki.AgentWiki
+    pub train_cases: Vec<agent_wiki.evolve.ReplayCase>
+    pub held_out_cases: Vec<agent_wiki.evolve.ReplayCase>
+    pub broken_skills: Vec<agent_wiki.model.NodeId>
+    pub expected_workflows: Vec<Vec<str>>
+    pub dream_time: agent_wiki.model.Timestamp
+}
+
+pub fn build_self_improve_dataset() -> SelfImproveDataset {
+    let wiki = agent_wiki.AgentWiki.new()
+    let t0 = agent_wiki.model.Timestamp.new(100)
+    let topics: [str; 3] = ["tls_cert_renewal", "cargo_cache_prune", "pg_vacuum_freeze"]
+    for topic in topics {
+        for copy in 0..4u64 {
+            let _ = try wiki.retain(
+                agent_wiki.model.NodeDraft.new(
+                    .Fact,
+                    "Note $topic copy $copy",
+                    "Operational rule for $topic: always verify checksum before rotating active production state and archive audit log.",
+                    agent_wiki.model.Timestamp.new(100 + copy),
+                ).with_tags([topic.clone()]),
+            )
+        }
+    }
+
+    let broken_skills: Vec<agent_wiki.model.NodeId> = []
+    let btopics: [str; 2] = ["release_broken_script", "backup_corrupt_cron"]
+    for idx in 0..2u64 {
+        let bt = btopics[idx]
+        let sid = (wiki.retain(
+            agent_wiki.model.NodeDraft.new(.Skill, "Broken Skill $bt", "Deprecated shell snippet for $bt.", t0)
+                .with_tags(["ops"])
+                .with_triggers([bt.clone()]),
+        ) catch { _ => continue }).node_id
+        for step in 0..6u64 {
+            let _ = try wiki.feedback(agent_wiki.evolve.EpisodeFeedback {
+                timestamp: agent_wiki.model.Timestamp.new(120 + idx * 10 + step),
+                query: "run $bt",
+                context_tags: ["ops"],
+                retrieved_nodes: [sid],
+                useful_nodes: [],
+                action_sequence: ["bad_step_a", "bad_step_b"],
+                invoked_procedures: [sid],
+                outcome: .Failure,
+                efficiency: 0.2,
+                error_note: .Some("$bt exits with status 137"),
+                failure_context_nodes: [],
+            })
+        }
+        broken_skills.push(sid)
+    }
+
+    let wf1: Vec<str> = ["run_clippy_strict", "run_unit_tests", "verify_release_binary"]
+    let wf2: Vec<str> = ["snapshot_db_wal", "apply_sql_migration", "run_smoke_queries"]
+
+    let rust_ent = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, "Rust Release Pipeline", "Release verification", t0).with_tags(["rust", "release"])) catch { _ => return SelfImproveDataset { wiki, train_cases: [], held_out_cases: [], broken_skills, expected_workflows: [wf1, wf2], dream_time: agent_wiki.model.Timestamp.new(350) } }).node_id
+    let rust_skill = (wiki.retain(agent_wiki.model.NodeDraft.new(.Skill, "Release Gate Checklist", "Run strict clippy, unit tests, and release binary verification before tagging.", t0).with_tags(["rust", "release"]).with_trust(.VerifiedTest, 0.95)) catch { _ => return SelfImproveDataset { wiki, train_cases: [], held_out_cases: [], broken_skills, expected_workflows: [wf1, wf2], dream_time: agent_wiki.model.Timestamp.new(350) } }).node_id
+    let _ = try wiki.link(.SkillAppliesTo, "applies", [agent_wiki.model.Participant.new(rust_ent, .Context), agent_wiki.model.Participant.new(rust_skill, .Procedure)], 1.2, t0)
+
+    let db_ent = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, "Database Schema Rollout", "Zero-downtime SQL rollout", t0).with_tags(["db", "migration"])) catch { _ => return SelfImproveDataset { wiki, train_cases: [], held_out_cases: [], broken_skills, expected_workflows: [wf1, wf2], dream_time: agent_wiki.model.Timestamp.new(350) } }).node_id
+    let db_skill = (wiki.retain(agent_wiki.model.NodeDraft.new(.Skill, "Schema Migration Checklist", "Snapshot WAL, apply SQL migration, and run smoke validation queries.", t0).with_tags(["db", "migration"]).with_trust(.VerifiedTest, 0.95)) catch { _ => return SelfImproveDataset { wiki, train_cases: [], held_out_cases: [], broken_skills, expected_workflows: [wf1, wf2], dream_time: agent_wiki.model.Timestamp.new(350) } }).node_id
+    let _ = try wiki.link(.SkillAppliesTo, "applies", [agent_wiki.model.Participant.new(db_ent, .Context), agent_wiki.model.Participant.new(db_skill, .Procedure)], 1.2, t0)
+
+    for i in 0..6u64 {
+        let _ = try wiki.feedback(agent_wiki.evolve.EpisodeFeedback {
+            timestamp: agent_wiki.model.Timestamp.new(200 + i * 5),
+            query: "prepare rust release verification",
+            context_tags: ["rust", "release"],
+            retrieved_nodes: [rust_ent, rust_skill],
+            useful_nodes: [rust_ent, rust_skill],
+            action_sequence: wf1.clone(),
+            invoked_procedures: [rust_skill],
+            outcome: .Success,
+            efficiency: 0.92,
+            error_note: .None,
+            failure_context_nodes: [],
+        })
+        let _ = try wiki.feedback(agent_wiki.evolve.EpisodeFeedback {
+            timestamp: agent_wiki.model.Timestamp.new(202 + i * 5),
+            query: "execute database schema rollout",
+            context_tags: ["db", "migration"],
+            retrieved_nodes: [db_ent, db_skill],
+            useful_nodes: [db_ent, db_skill],
+            action_sequence: wf2.clone(),
+            invoked_procedures: [db_skill],
+            outcome: .Success,
+            efficiency: 0.90,
+            error_note: .None,
+            failure_context_nodes: [],
+        })
+    }
+
+    let train_cases: Vec<agent_wiki.evolve.ReplayCase> = []
+    let held_out_cases: Vec<agent_wiki.evolve.ReplayCase> = []
+    let dream_time = agent_wiki.model.Timestamp.new(350)
+
+    for i in 0..6u64 {
+        let symptom = (wiki.retain(agent_wiki.model.NodeDraft.new(.Fact, "IncidentCode_X$i", "Telemetry reported IncidentCode_X$i anomaly.", t0)) catch { _ => continue }).node_id
+        let mid = (wiki.retain(agent_wiki.model.NodeDraft.new(.Entity, "SubsystemNode_$i", "Internal component SubsystemNode_$i.", t0)) catch { _ => continue }).node_id
+        let fix = (wiki.retain(agent_wiki.model.NodeDraft.new(.Skill, "Remedy_$i", "Execute calibrated recovery sequence alpha_$i.", t0).with_trust(.VerifiedTest, 0.95)) catch { _ => continue }).node_id
+        let _ = try wiki.link(.FactRelation, "causes", [agent_wiki.model.Participant.new(symptom, .Subject), agent_wiki.model.Participant.new(mid, .Object)], 1.25, t0)
+        let _ = try wiki.link(.SkillAppliesTo, "fixes", [agent_wiki.model.Participant.new(mid, .Context), agent_wiki.model.Participant.new(fix, .Procedure)], 1.30, t0)
+        let rc = agent_wiki.evolve.ReplayCase {
+            query: "investigate IncidentCode_X$i anomaly",
+            context_tags: [],
+            expected_nodes: [fix],
+            forbidden_nodes: broken_skills.clone(),
+            temporal: .Current(dream_time),
+        }
+        if i < 3 { train_cases.push(move rc) } else { held_out_cases.push(move rc) }
+    }
+
+    held_out_cases.push(agent_wiki.evolve.ReplayCase {
+        query: "prepare rust release verification",
+        context_tags: ["rust", "release"],
+        expected_nodes: [rust_skill],
+        forbidden_nodes: broken_skills.clone(),
+        temporal: .Current(dream_time),
+    })
+    held_out_cases.push(agent_wiki.evolve.ReplayCase {
+        query: "execute database schema rollout",
+        context_tags: ["db", "migration"],
+        expected_nodes: [db_skill],
+        forbidden_nodes: broken_skills.clone(),
+        temporal: .Current(dream_time),
+    })
+
+    SelfImproveDataset { wiki, train_cases, held_out_cases, broken_skills, expected_workflows: [wf1, wf2], dream_time }
+}
+
+/// Exact Track 6 scale dataset matching `agent_wiki_rs::bench::datasets::build_scale_dataset` 1:1.
+pub fn build_scale_dataset(num_nodes: u64) -> (agent_wiki.AgentWiki, agent_wiki.model.Timestamp) {
+    let wiki = agent_wiki.AgentWiki.new()
+    let now = agent_wiki.model.Timestamp.new(1000)
+    let topics: [str; 10] = [
+        "storage", "network", "compiler", "security", "scheduler",
+        "memory", "database", "testing", "deploy", "observability",
+    ]
+    let ids: Vec<agent_wiki.model.NodeId> = Vec.with_capacity(num_nodes)
+    for i in 0..num_nodes {
+        let t1 = topics[i % 10]
+        let t2 = topics[(i * 7 + 3) % 10]
+        let kind: agent_wiki.model.NodeKind = match i % 5 {
+            0 => .WikiPage
+            1 => .Entity
+            2 => .Skill
+            _ => .Fact
+        }
+        let id = wiki.store.insert_raw_node(
+            agent_wiki.model.NodeDraft.new(
+                kind,
+                "${t1}_${t2}_item_$i",
+                "Structured engineering artifact $i for $t1 interacting with $t2 subsystem invariants and error handling.",
+                agent_wiki.model.Timestamp.new(100 + (i % 500)),
+            ).with_tags([t1.clone(), t2.clone()]),
+        )
+        ids.push(id)
+    }
+    for i in 2..num_nodes {
+        let _ = try wiki.link(
+            .FactRelation,
+            "local_triad",
+            [
+                agent_wiki.model.Participant.new(ids[i], .Subject),
+                agent_wiki.model.Participant.new(ids[i - 1], .Object),
+                agent_wiki.model.Participant.new(ids[i - 2], .Context),
+            ],
+            1.0,
+            now,
+        )
+        if i % 4 == 0 && i >= 20 {
+            let _ = try wiki.link(
+                .SkillAppliesTo,
+                "bridge",
+                [
+                    agent_wiki.model.Participant.new(ids[i], .Procedure),
+                    agent_wiki.model.Participant.new(ids[(i * 13) % i], .Context),
+                ],
+                1.1,
+                now,
+            )
+        }
+    }
+    (wiki, now)
+}

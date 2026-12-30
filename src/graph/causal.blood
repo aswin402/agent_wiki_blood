@@ -1,0 +1,195 @@
+namespace agent_wiki.graph
+
+/// Allen-13 Causal Chain Pruning Report: drops anachronistic causal edges where Cause happens AFTER Effect!
+pub struct CausalChainResult {
+    pub valid_chain: Vec<agent_wiki.model.NodeId>
+    pub pruned_anachronisms: u64
+}
+
+/// Validates a sequence of causal hops using exact Allen-13 interval relations:
+/// rejects any hop `(u -> v)` whose temporal relation is `.After` or `.MetBy` (anachronistic!).
+pub fn prune_anachronistic_causal_chain(
+    store: HypergraphStore,
+    chain: Vec<agent_wiki.model.NodeId>,
+) -> CausalChainResult {
+    if chain.is_empty() {
+        return CausalChainResult { valid_chain: [], pruned_anachronisms: 0 }
+    }
+    let valid: Vec<agent_wiki.model.NodeId> = [chain[0]]
+    let pruned: u64 = 0
+    for i in 1..chain.len() {
+        let prev_id = valid[valid.len() - 1]
+        let cur_id = chain[i]
+        if store.node_view(prev_id) is .Some(a) && store.node_view(cur_id) is .Some(b) {
+            let rel = a.temporal.allen_relation(b.temporal)
+            if rel is .After | .MetBy || a.temporal.valid_from.raw > b.temporal.valid_from.raw {
+                pruned += 1
+            } else {
+                valid.push(cur_id)
+            }
+        }
+    }
+    CausalChainResult { valid_chain: valid, pruned_anachronisms: pruned }
+}
+
+/// Semantic Layer SQL Table & Join Edge for Steiner-Tree SQL Join Planning + Fan-Out Guard (Track 42)!
+pub struct SemanticJoinEdge {
+    pub from_table: str
+    pub to_table: str
+    pub on_clause: str
+    pub is_many_to_one: bool
+}
+
+pub struct SemanticCatalog {
+    pub tables: Vec<str>
+    pub edges: Vec<SemanticJoinEdge>
+}
+
+pub fn SemanticCatalog.new() -> SemanticCatalog { SemanticCatalog { tables: [], edges: [] } }
+
+pub fn SemanticCatalog.add_table(mut cat: SemanticCatalog, name: str) {
+    if !cat.tables.contains(name) { cat.tables.push(name.clone()) }
+}
+
+pub fn SemanticCatalog.add_join(mut cat: SemanticCatalog, from_t: str, to_t: str, on_clause: str, is_many_to_one: bool) {
+    cat.add_table(from_t)
+    cat.add_table(to_t)
+    cat.edges.push(SemanticJoinEdge { from_table: from_t.clone(), to_table: to_t.clone(), on_clause: on_clause.clone(), is_many_to_one })
+}
+
+pub struct JoinPlanResult {
+    pub answerable: bool
+    pub fan_out_risk: bool
+    pub join_clauses: Vec<str>
+    pub missing_tables: Vec<str>
+}
+
+/// Steiner-Tree Semantic Layer Join Planner with Answerability Gate & Fan-Out Chasm Detection!
+pub fn SemanticCatalog.plan_join(cat: SemanticCatalog, required_tables: Vec<str>) -> JoinPlanResult {
+    let missing: Vec<str> = []
+    for t in required_tables {
+        if !cat.tables.contains(t) { missing.push(t.clone()) }
+    }
+    if !missing.is_empty() || required_tables.is_empty() {
+        return JoinPlanResult { answerable: false, fan_out_risk: false, join_clauses: [], missing_tables: missing }
+    }
+    if required_tables.len() == 1 {
+        return JoinPlanResult { answerable: true, fan_out_risk: false, join_clauses: [], missing_tables: [] }
+    }
+
+    // BFS spanning tree from `required_tables[0]` reaching all other required tables!
+    let clauses: Vec<str> = []
+    let fan_out = false
+    let connected: Set<str> = Set.new()
+    let _ = connected.insert(required_tables[0].clone())
+
+    for ti in 1..required_tables.len() {
+        let target = required_tables[ti]
+        if connected.contains(target) { continue }
+        // BFS from all currently connected tables to `target`.
+        let parent_tbl: Map<str, str> = Map.new()
+        let parent_edge: Map<str, u64> = Map.new()
+        let queue: Vec<str> = []
+        let citems = connected.items_view()
+        for ci in 0..citems.len() { queue.push(citems[ci].clone()) }
+        let head: u64 = 0
+        let found = false
+        while head < queue.len() && !found {
+            let u = queue[head].clone()
+            head += 1
+            for ei in 0..cat.edges.len() {
+                let e = cat.edges[ei]
+                let nxt = if e.from_table == u { e.to_table.clone() }
+                    else if e.to_table == u { e.from_table.clone() }
+                    else { "" }
+                if !nxt.is_empty() && !connected.contains(nxt) && !parent_tbl.contains(nxt) {
+                    parent_tbl.insert(nxt.clone(), u.clone())
+                    parent_edge.insert(nxt.clone(), ei)
+                    if nxt == target { found = true; break }
+                    queue.push(move nxt)
+                }
+            }
+        }
+        if !found {
+            return JoinPlanResult { answerable: false, fan_out_risk: fan_out, join_clauses: clauses, missing_tables: [target.clone()] }
+        }
+        let cur = target.clone()
+        let one_to_many_hops: u64 = 0
+        while !connected.contains(cur) {
+            let _ = connected.insert(cur.clone())
+            if parent_edge.lookup(cur) is .Some(ei) {
+                let e = cat.edges[ei]
+                let clause = "JOIN ${cur} ON ${e.on_clause}"
+                if !clauses.contains(clause) { clauses.push(move clause) }
+                if e.to_table == cur && !e.is_many_to_one { one_to_many_hops += 1 }
+            }
+            if parent_tbl.lookup(cur) is .Some(pr) { cur = pr } else { break }
+        }
+        if one_to_many_hops >= 2 { fan_out = true }
+    }
+    JoinPlanResult { answerable: true, fan_out_risk: fan_out, join_clauses: clauses, missing_tables: [] }
+}
+
+/// `AMA-Bench` 40-Step Agent Trajectory Causal Engine (Track 50)!
+pub struct TrajectoryStep {
+    pub step_idx: u64
+    pub action: str
+    pub state_key: str
+    pub outcome: str
+    pub caused_by: Option<u64>
+}
+
+pub struct TrajectoryCausalGraph {
+    pub steps: Vec<TrajectoryStep>
+}
+
+pub fn TrajectoryCausalGraph.new() -> TrajectoryCausalGraph { TrajectoryCausalGraph { steps: [] } }
+
+pub fn TrajectoryCausalGraph.record_step(mut g: TrajectoryCausalGraph, action: str, state_key: str, outcome: str) -> u64 {
+    let idx = g.steps.len()
+    // Automatically link to the most recent prior step touching the same `state_key`!
+    let prev: Option<u64> = .None
+    let k = g.steps.len()
+    while k > 0 {
+        k -= 1
+        if g.steps[k].state_key == state_key { prev = .Some(k); break }
+    }
+    g.steps.push(TrajectoryStep { step_idx: idx, action: action.clone(), state_key: state_key.clone(), outcome: outcome.clone(), caused_by: prev })
+    idx
+}
+
+/// Traces the exact root-cause step chain backward from a terminal failure step!
+pub fn TrajectoryCausalGraph.trace_root_cause(g: TrajectoryCausalGraph, step_idx: u64) -> Vec<u64> {
+    let chain: Vec<u64> = []
+    let cur: Option<u64> = if step_idx < g.steps.len() { .Some(step_idx) } else { .None }
+    let guard: u64 = 0
+    while cur is .Some(c) && guard < 128 {
+        chain.push(c)
+        cur = g.steps[c].caused_by
+        guard += 1
+    }
+    chain
+}
+
+test "allen-13 causal pruning, steiner semantic SQL join, and AMA-Bench 40-step trajectory trace" {
+    let store = HypergraphStore.new()
+    let c1 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, "Config Changed", "t=100", agent_wiki.model.Timestamp.new(100)))
+    let bad = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, "Anachronistic", "t=50", agent_wiki.model.Timestamp.new(50)))
+    let c2 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, "Outage", "t=200", agent_wiki.model.Timestamp.new(200)))
+    let pr = prune_anachronistic_causal_chain(store, [c1, bad, c2])
+    assert pr.valid_chain == [c1, c2] && pr.pruned_anachronisms == 1
+
+    let cat = SemanticCatalog.new()
+    cat.add_join("orders", "customers", "orders.cust_id = customers.id", true)
+    cat.add_join("customers", "regions", "customers.region_id = regions.id", true)
+    let jp = cat.plan_join(["orders", "regions"])
+    assert jp.answerable && jp.join_clauses.len() == 2 && !jp.fan_out_risk
+    assert !cat.plan_join(["orders", "nonexistent"]).answerable
+
+    let traj = TrajectoryCausalGraph.new()
+    let root = traj.record_step("set_env_port=5433", "db_port", "ok")
+    for i in 0..38u64 { let _ = traj.record_step("noop_$i", "other_$i", "ok") }
+    let fail_s = traj.record_step("connect_db", "db_port", "ERR_CONN_REFUSED")
+    let chain = traj.trace_root_cause(fail_s)
+    assert chain.len() == 2 && chain[0] == fail_s && chain[1] == root
+}

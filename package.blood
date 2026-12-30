@@ -1,0 +1,5 @@
+Package {
+    name: "agent_wiki"
+    version: "0.0.1"
+    entry: "agent_wiki.main"
+}

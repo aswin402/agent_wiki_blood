@@ -1,0 +1,148 @@
+namespace agent_wiki.retrieval
+
+/// 6-Intent Zero-LLM Auto-Router Categories (Tracks 22, 23, 30).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum QueryIntent {
+    FactLookup
+    MultiHopReasoning
+    TemporalHistory
+    ProceduralSkill
+    GlobalSynthesis
+    CodeSymbol
+}
+
+@derive(Copy, Eq, Show)
+pub struct RouteDecision {
+    pub intent: QueryIntent
+    pub confidence: f64
+    pub prefer_global_rag: bool
+    pub prefer_code_symbols: bool
+    pub prefer_procedural: bool
+    pub temporal_sensitive: bool
+}
+
+/// Pure structural + lexical 6-Intent Zero-LLM Auto-Router (100% domain-agnostic; supports PascalCase/snake_case!).
+pub fn classify_query_intent(query: str) -> RouteDecision {
+    let low = std.text.ascii_lower_str(query.trim())
+    let raw_words = tokenize_raw_words(query)
+
+    // 1. CodeSymbol detection: file paths, `::`, `()`, PascalCase identifiers, or `file:line`!
+    let has_pascal = detect_pascal_case_token(query)
+    let has_code_syntax = query.contains("::") || query.contains("()") || query.contains(".rs")
+        || query.contains(".blood") || query.contains(".ts") || query.contains(".py")
+        || query.contains(".go") || query.contains("fn ") || query.contains("struct ")
+        || has_word_in(raw_words, ["function", "method", "caller", "callers", "symbol", "definition", "signature", "blast", "radius"])
+    if has_code_syntax || (has_pascal && !has_word_in(raw_words, ["when", "history", "previously", "overview", "summarize"])) {
+        return RouteDecision {
+            intent: .CodeSymbol, confidence: 0.90,
+            prefer_global_rag: false, prefer_code_symbols: true, prefer_procedural: false, temporal_sensitive: false,
+        }
+    }
+
+    // 2. Temporal / Historical time-travel intent.
+    if has_word_in(raw_words, ["history", "historical", "previously", "before", "earlier", "used", "ago", "yesterday", "timeline", "changed", "supersede", "superseded", "as_of"])
+        || low.contains("at t=") || low.contains("last week") || low.contains("last month")
+    {
+        return RouteDecision {
+            intent: .TemporalHistory, confidence: 0.92,
+            prefer_global_rag: false, prefer_code_symbols: false, prefer_procedural: false, temporal_sensitive: true,
+        }
+    }
+
+    // 3. Global Synthesis / Whole-Corpus Overview intent.
+    if has_word_in(raw_words, ["overview", "summarize", "summary", "architecture", "themes", "across", "domains", "landscape", "comprehensive", "global", "all"])
+        && (raw_words.len() >= 3)
+    {
+        return RouteDecision {
+            intent: .GlobalSynthesis, confidence: 0.88,
+            prefer_global_rag: true, prefer_code_symbols: false, prefer_procedural: false, temporal_sensitive: false,
+        }
+    }
+
+    // 4. Procedural Skill / Remediation / Runbook intent.
+    let has_upper_code = detect_upper_snake_code(query)
+    if has_upper_code
+        || has_word_in(raw_words, ["fix", "recover", "recovery", "runbook", "playbook", "workflow", "steps", "deploy", "rollback", "migrate", "troubleshoot", "remediate", "skill"])
+        || low.starts_with("how to ") || low.starts_with("how do ")
+    {
+        return RouteDecision {
+            intent: .ProceduralSkill, confidence: 0.91,
+            prefer_global_rag: false, prefer_code_symbols: false, prefer_procedural: true, temporal_sensitive: false,
+        }
+    }
+
+    // 5. Multi-Hop Causal / Relational Reasoning intent.
+    if has_word_in(raw_words, ["why", "cause", "caused", "impact", "depend", "depends", "relationship", "connect", "between", "compare", "versus", "vs", "chain", "downstream", "upstream"]) {
+        return RouteDecision {
+            intent: .MultiHopReasoning, confidence: 0.86,
+            prefer_global_rag: false, prefer_code_symbols: false, prefer_procedural: false, temporal_sensitive: false,
+        }
+    }
+
+    // 6. Default: Direct Fact Lookup.
+    RouteDecision {
+        intent: .FactLookup, confidence: 0.80,
+        prefer_global_rag: false, prefer_code_symbols: false, prefer_procedural: false, temporal_sensitive: false,
+    }
+}
+
+priv fn has_word_in(words: Vec<str>, targets: Vec<str>) -> bool {
+    for w in words {
+        if targets.contains(w) { return true }
+    }
+    false
+}
+
+priv fn detect_pascal_case_token(query: str) -> bool {
+    let raw: [u8] = query
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && !std.text.is_ascii_alnum(raw[i]) { i += 1 }
+        let s = i
+        while i < n && std.text.is_ascii_alnum(raw[i]) { i += 1 }
+        if i - s >= 5 && std.text.is_ascii_upper(raw[s]) {
+            let saw_low = false
+            let saw_inner_up = false
+            for k in (s + 1)..i {
+                if std.text.is_ascii_lower(raw[k]) { saw_low = true }
+                else if saw_low && std.text.is_ascii_upper(raw[k]) { saw_inner_up = true; break }
+            }
+            if saw_low && saw_inner_up { return true }
+        }
+    }
+    false
+}
+
+priv fn detect_upper_snake_code(query: str) -> bool {
+    let raw: [u8] = query
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && std.text.is_ascii_space(raw[i]) { i += 1 }
+        let s = i
+        while i < n && !std.text.is_ascii_space(raw[i]) { i += 1 }
+        if i - s >= 5 {
+            let has_us = false
+            let has_up = false
+            let all_ok = true
+            for k in s..i {
+                let b = raw[k]
+                if b == '_' { has_us = true }
+                else if std.text.is_ascii_upper(b) { has_up = true }
+                else if !std.text.is_ascii_digit(b) { all_ok = false; break }
+            }
+            if has_us && has_up && all_ok { return true }
+        }
+    }
+    false
+}
+
+test "6-intent zero-LLM auto-router accurately classifies all 6 intents including PascalCase" {
+    assert classify_query_intent("where is HypergraphStore defined").intent == .CodeSymbol
+    assert classify_query_intent("what database did backend use previously before migration").intent == .TemporalHistory
+    assert classify_query_intent("give an architecture overview across all storage domains").intent == .GlobalSynthesis
+    assert classify_query_intent("how to fix ERR_WAL_STALL during checkpoint").intent == .ProceduralSkill
+    assert classify_query_intent("why does lock contention impact downstream latency").intent == .MultiHopReasoning
+    assert classify_query_intent("backend database port").intent == .FactLookup
+}

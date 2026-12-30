@@ -1,0 +1,616 @@
+namespace agent_wiki.graph
+
+/// Outcome classification for an executed agent episode.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum EpisodeOutcome {
+    Success
+    Partial
+    Failure
+}
+
+pub fn EpisodeOutcome.reward(o: EpisodeOutcome) -> f64 {
+    match o {
+        .Success => 1.0
+        .Partial => 0.45
+        .Failure => 0.0
+    }
+}
+
+pub fn EpisodeOutcome.as_str(o: EpisodeOutcome) -> str {
+    match o {
+        .Success => "success"
+        .Partial => "partial"
+        .Failure => "failure"
+    }
+}
+
+/// Recorded execution episode for credit assignment, workflow mining, and replay gates.
+pub struct EpisodeRecord {
+    pub id: agent_wiki.model.EpisodeId
+    pub timestamp: agent_wiki.model.Timestamp
+    pub query: str
+    pub context_tags: Vec<str>
+    pub retrieved_nodes: Vec<agent_wiki.model.NodeId>
+    pub useful_nodes: Vec<agent_wiki.model.NodeId>
+    pub action_sequence: Vec<str>
+    pub invoked_procedures: Vec<agent_wiki.model.NodeId>
+    pub outcome: EpisodeOutcome
+    pub efficiency: f64
+    pub error_note: Option<str>
+}
+
+/// Chronological append-only operation entry (`log.md`).
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub timestamp: agent_wiki.model.Timestamp
+    pub op: str
+    pub title: str
+    pub summary: str
+}
+
+/// Persisted corpus-adaptive runtime parameters (`auto_tune_corpus`).
+pub struct CorpusProfile {
+    pub hub_stopwords: Set<str>
+    pub recommended_relevance_budget_q: u64 = 0
+    pub recommended_hnsw_ef_search: u64 = 0
+    pub corpus_archetype: str = ""
+}
+
+pub fn CorpusProfile.empty() -> CorpusProfile {
+    CorpusProfile {
+        hub_stopwords: Set.new(),
+        recommended_relevance_budget_q: 0,
+        recommended_hnsw_ef_search: 0,
+        corpus_archetype: "",
+    }
+}
+
+/// Dirty node mutation ring entry for `O(delta)` incremental index sync.
+@derive(Copy, Eq)
+pub struct DirtyNodeEntry {
+    pub rev: u64
+    pub node_id: agent_wiki.model.NodeId
+}
+
+/// Unresolved link record for structural linting.
+@derive(Eq, Show)
+pub struct UnresolvedLink {
+    pub source: agent_wiki.model.NodeId
+    pub target: str
+}
+
+/// Dense O(1) slot-indexed bi-temporal attributed hypergraph store.
+///
+/// Architectural advantage over Rust `BTreeMap<NodeId, Node>`:
+/// `NodeId(k)` lives directly at `nodes[k - 1]` and `incidence[k - 1]`, and `EdgeId(k)` lives
+/// at `edges[k - 1]`. Every lookup is an O(1) contiguous array load with zero tree pointer
+/// chasing while remaining strictly deterministic in ascending ID order.
+pub struct HypergraphStore {
+    pub nodes: Vec<agent_wiki.model.Node>
+    pub edges: Vec<agent_wiki.model.Hyperedge>
+    pub incidence: Vec<Vec<agent_wiki.model.EdgeId>>
+    pub claim_slots: Map<str, Vec<agent_wiki.model.NodeId>>
+    pub episodes: Vec<EpisodeRecord>
+    pub operation_log: Vec<LogEntry>
+    pub unresolved_links: Vec<UnresolvedLink>
+    pub core_blocks: Map<str, agent_wiki.model.CoreMemoryBlock>
+    pub ontology: agent_wiki.model.OntologySchema
+    pub corpus_profile: CorpusProfile
+    pub teams: agent_wiki.model.TeamRegistry
+    pub tool_descriptions: Map<str, str>
+    pub revoked_nodes: Set<agent_wiki.model.NodeId>
+    pub dirty_node_log: Vec<DirtyNodeEntry>
+    pub dirty_log_floor_rev: u64
+    pub revision: u64
+}
+
+pub fn HypergraphStore.new() -> HypergraphStore {
+    HypergraphStore {
+        nodes: [],
+        edges: [],
+        incidence: [],
+        claim_slots: Map.new(),
+        episodes: [],
+        operation_log: [],
+        unresolved_links: [],
+        core_blocks: Map.new(),
+        ontology: agent_wiki.model.OntologySchema.empty(),
+        corpus_profile: CorpusProfile.empty(),
+        teams: agent_wiki.model.TeamRegistry.new(),
+        tool_descriptions: Map.new(),
+        revoked_nodes: Set.new(),
+        dirty_node_log: [],
+        dirty_log_floor_rev: 0,
+        revision: 0,
+    }
+}
+
+pub fn HypergraphStore.node_count(s: HypergraphStore) -> u64 {
+    s.nodes.len()
+}
+
+pub fn HypergraphStore.edge_count(s: HypergraphStore) -> u64 {
+    s.edges.len()
+}
+
+pub fn HypergraphStore.has_node(s: HypergraphStore, id: agent_wiki.model.NodeId) -> bool {
+    id.raw >= 1 && id.raw <= s.nodes.len()
+}
+
+/// Zero-clone O(1) borrowed view of a node by ID.
+pub fn HypergraphStore.node_view(s: HypergraphStore, id: agent_wiki.model.NodeId) -> Option<view agent_wiki.model.Node> {
+    if id.raw == 0 || id.raw > s.nodes.len() { return .None }
+    s.nodes.get_view(id.raw - 1)
+}
+
+/// Zero-clone O(1) borrowed view of a hyperedge by ID.
+pub fn HypergraphStore.edge_view(s: HypergraphStore, id: agent_wiki.model.EdgeId) -> Option<view agent_wiki.model.Hyperedge> {
+    if id.raw == 0 || id.raw > s.edges.len() { return .None }
+    s.edges.get_view(id.raw - 1)
+}
+
+/// Zero-clone O(1) view of incident hyperedges for `id`.
+pub fn HypergraphStore.incident_edges_view(s: HypergraphStore, id: agent_wiki.model.NodeId) -> Option<view Vec<agent_wiki.model.EdgeId>> {
+    if id.raw == 0 || id.raw > s.incidence.len() { return .None }
+    s.incidence.get_view(id.raw - 1)
+}
+
+pub fn HypergraphStore.incident_degree(s: HypergraphStore, id: agent_wiki.model.NodeId) -> u64 {
+    if id.raw == 0 || id.raw > s.incidence.len() { return 0 }
+    s.incidence[id.raw - 1].len()
+}
+
+/// Mutates a node in place in O(1), bumps store revision, and records dirty delta.
+pub fn HypergraphStore.with_node_mut(
+    mut s: HypergraphStore,
+    id: agent_wiki.model.NodeId,
+    f: (mut agent_wiki.model.Node) -> (),
+) -> bool {
+    if id.raw == 0 || id.raw > s.nodes.len() { return false }
+    s.revision += 1
+    record_dirty_node(mut s, id)
+    f(mut s.nodes[id.raw - 1])
+    true
+}
+
+/// Mutates a node in place without bumping revision (e.g., quiet access/metadata updates).
+pub fn HypergraphStore.with_node_mut_quiet(
+    mut s: HypergraphStore,
+    id: agent_wiki.model.NodeId,
+    f: (mut agent_wiki.model.Node) -> (),
+) -> bool {
+    if id.raw == 0 || id.raw > s.nodes.len() { return false }
+    f(mut s.nodes[id.raw - 1])
+    true
+}
+
+/// Mutates a hyperedge in place in O(1) and bumps revision.
+pub fn HypergraphStore.with_edge_mut(
+    mut s: HypergraphStore,
+    id: agent_wiki.model.EdgeId,
+    f: (mut agent_wiki.model.Hyperedge) -> (),
+) -> bool {
+    if id.raw == 0 || id.raw > s.edges.len() { return false }
+    s.revision += 1
+    f(mut s.edges[id.raw - 1])
+    true
+}
+
+priv fn record_dirty_node(mut s: HypergraphStore, id: agent_wiki.model.NodeId) {
+    s.dirty_node_log.push(DirtyNodeEntry { rev: s.revision, node_id: id })
+    if s.dirty_node_log.len() > 128 {
+        let excess = s.dirty_node_log.len() - 128
+        let dropped_rev = s.dirty_node_log[excess - 1].rev
+        if dropped_rev > s.dirty_log_floor_rev {
+            s.dirty_log_floor_rev = dropped_rev
+        }
+        s.dirty_node_log.drop_front(excess)
+    }
+}
+
+/// Returns deduplicated `NodeId`s mutated strictly after `since_rev`, or `.None` if full rebuild needed.
+pub fn HypergraphStore.dirty_nodes_since(s: HypergraphStore, since_rev: u64) -> Option<Vec<agent_wiki.model.NodeId>> {
+    if since_rev == 0 || since_rev < s.dirty_log_floor_rev { return .None }
+    let seen: Set<agent_wiki.model.NodeId> = Set.new()
+    let out: Vec<agent_wiki.model.NodeId> = []
+    for entry in s.dirty_node_log {
+        if entry.rev > since_rev && seen.insert(entry.node_id) {
+            out.push(entry.node_id)
+        }
+    }
+    .Some(out)
+}
+
+/// Looks up all fact node IDs sharing canonical claim slot `slot_id`.
+pub fn HypergraphStore.facts_in_slot(s: HypergraphStore, slot_id: str) -> Vec<agent_wiki.model.NodeId> {
+    if s.claim_slots.get_view(slot_id) is .Some(v) {
+        let out: Vec<agent_wiki.model.NodeId> = Vec.with_capacity(v.len())
+        for i in 0..v.len() { out.push(v[i]) }
+        out
+    } else {
+        []
+    }
+}
+
+/// Low-level node insertion without AGM revision.
+pub fn HypergraphStore.insert_raw_node(mut s: HypergraphStore, move draft: agent_wiki.model.NodeDraft) -> agent_wiki.model.NodeId {
+    let id = agent_wiki.model.NodeId.new(s.nodes.len() + 1)
+    let tags: Vec<str> = []
+    for t in draft.tags {
+        let clean = std.text.ascii_lower_str(t.trim())
+        if !clean.is_empty() { tags.push(move clean) }
+    }
+    let content = agent_wiki.model.TierContent.new(draft.kind, draft.title, tags, draft.digest, draft.body)
+    let opinion = agent_wiki.model.Opinion.from_source(draft.source_trust, draft.confidence)
+    let temporal = agent_wiki.model.BiTemporal.new(draft.valid_from, draft.tx_time)
+
+    if draft.claim_key is .Some(ck) {
+        let slot = ck.slot_id()
+        s.claim_slots.push_entry(move slot, id)
+    }
+
+    let node = agent_wiki.model.Node {
+        id,
+        kind: draft.kind,
+        status: draft.status,
+        title: draft.title,
+        tags,
+        triggers: draft.triggers,
+        content,
+        temporal,
+        opinion,
+        source_trust: draft.source_trust,
+        claim_key: draft.claim_key,
+        actr: agent_wiki.model.ActrTrace.new(draft.tx_time),
+        bandit: agent_wiki.model.BanditStats.default_new(),
+        embedding: draft.embedding,
+        workflow_steps: draft.workflow_steps,
+        community_id: .None,
+        source_loc: draft.source_loc,
+        complexity: draft.complexity,
+        project_scope: draft.project_scope,
+        resource_uri: draft.resource_uri,
+        okf_type: draft.okf_type,
+        extra_frontmatter: draft.extra_frontmatter,
+        access: draft.access,
+        expires_at: draft.expires_at,
+        memory_category: draft.memory_category,
+        immutable: draft.immutable,
+        custom_category: draft.custom_category,
+        memory_tier: draft.memory_tier,
+        index_fields: draft.index_fields,
+        geo_location: draft.geo_location,
+        forget_after: draft.forget_after,
+        forget_reason: draft.forget_reason,
+        forgotten_at: .None,
+        version: 1,
+    }
+    s.nodes.push(move node)
+    s.incidence.push([])
+    s.revision += 1
+    record_dirty_node(mut s, id)
+    id
+}
+
+/// Adds a typed n-ary hyperedge connecting `k >= 2` participants.
+pub fn HypergraphStore.add_hyperedge(
+    mut s: HypergraphStore,
+    kind: agent_wiki.model.EdgeKind,
+    label: str,
+    move participants: Vec<agent_wiki.model.Participant>,
+    base_weight: f64,
+    opinion: agent_wiki.model.Opinion,
+    temporal: agent_wiki.model.BiTemporal,
+) -> agent_wiki.model.EdgeId fails { agent_wiki.WikiError } {
+    if participants.len() < 2 {
+        fail agent_wiki.WikiError.InvalidInput("hyperedge requires at least 2 participants")
+    }
+    for p in participants {
+        if !s.has_node(p.node) {
+            fail agent_wiki.WikiError.NodeNotFound(p.node.raw)
+        }
+    }
+    let id = agent_wiki.model.EdgeId.new(s.edges.len() + 1)
+    for p in participants {
+        let slot = p.node.slot()
+        if !s.incidence[slot].contains(id) {
+            s.incidence[slot].push(id)
+        }
+    }
+    let edge = agent_wiki.model.Hyperedge {
+        id,
+        kind,
+        label: label.clone(),
+        participants,
+        base_weight: std.f64.max(base_weight, 0.05),
+        hebbian_weight: 1.0,
+        feedback_weight: 1.0,
+        temporal,
+        opinion,
+    }
+    s.edges.push(move edge)
+    s.revision += 1
+    id
+}
+
+pub fn HypergraphStore.add_directed_edge(
+    mut s: HypergraphStore,
+    kind: agent_wiki.model.EdgeKind,
+    label: str,
+    from: agent_wiki.model.Participant,
+    to: agent_wiki.model.Participant,
+    base_weight: f64,
+    now: agent_wiki.model.Timestamp,
+) -> agent_wiki.model.EdgeId fails { agent_wiki.WikiError } {
+    s.add_hyperedge(
+        kind,
+        label,
+        [from, to],
+        base_weight,
+        agent_wiki.model.Opinion.default_observed(),
+        agent_wiki.model.BiTemporal.at(now),
+    )?
+}
+
+/// Appends an `EpisodeRecord` and assigns its monotonic `EpisodeId`.
+pub fn HypergraphStore.push_episode(mut s: HypergraphStore, move rec: EpisodeRecord) -> agent_wiki.model.EpisodeId {
+    let id = agent_wiki.model.EpisodeId.new(s.episodes.len() + 1)
+    let saved = EpisodeRecord { id, ..rec }
+    s.episodes.push(move saved)
+    s.revision += 1
+    id
+}
+
+/// Returns all nodes valid under `query`.
+pub fn HypergraphStore.valid_nodes(s: HypergraphStore, query: agent_wiki.model.TemporalQuery, include_candidates: bool) -> Vec<agent_wiki.model.NodeId> {
+    let out: Vec<agent_wiki.model.NodeId> = []
+    for n in s.nodes {
+        let status_ok = match query {
+            .Current(now) => {
+                (n.status == .Active || (include_candidates && n.status == .Candidate))
+                    && !n.is_forgotten_at(now)
+                    && !n.is_expired_at(now)
+            }
+            .PointInTime { .. } => {
+                !(n.status is .Disputed | .Archived)
+                    && (n.status != .Candidate || include_candidates)
+            }
+            .AllHistory => true
+        }
+        if status_ok && n.temporal.matches(query) {
+            out.push(n.id)
+        }
+    }
+    out
+}
+
+/// `Graphiti`-style edge-level temporal invalidation (`invalid_at`).
+pub fn HypergraphStore.assert_exclusive_hyperedge(
+    mut s: HypergraphStore,
+    kind: agent_wiki.model.EdgeKind,
+    label: str,
+    subject: agent_wiki.model.NodeId,
+    object: agent_wiki.model.NodeId,
+    weight: f64,
+    opinion: agent_wiki.model.Opinion,
+    valid_from: agent_wiki.model.Timestamp,
+    tx_time: agent_wiki.model.Timestamp,
+) -> (agent_wiki.model.EdgeId, Vec<agent_wiki.model.EdgeId>) fails { agent_wiki.WikiError } {
+    let norm_label = std.text.ascii_lower_str(label.trim())
+    let invalidated: Vec<agent_wiki.model.EdgeId> = []
+    let inc = if s.has_node(subject) { s.incidence[subject.slot()].clone() } else { [] }
+    for eid in inc {
+        let should_close = if s.edge_view(eid) is .Some(e) {
+            let first_ok = !e.participants.is_empty() && e.participants[0].node == subject
+            let other_target = false
+            for i in 1..e.participants.len() {
+                if e.participants[i].node != object { other_target = true; break }
+            }
+            e.kind == kind
+                && e.temporal.valid_to is .None
+                && e.temporal.tx_to is .None
+                && std.text.ascii_lower_str(e.label.trim()) == norm_label
+                && first_ok
+                && other_target
+        } else {
+            false
+        }
+        if should_close {
+            let _ = s.with_edge_mut(eid) { mut e => e.temporal.close_valid(valid_from) }
+            invalidated.push(eid)
+        }
+    }
+    let new_eid = s.add_hyperedge(
+        kind,
+        label,
+        [
+            agent_wiki.model.Participant.new(subject, .Subject),
+            agent_wiki.model.Participant.new(object, .Object),
+        ],
+        weight,
+        opinion,
+        agent_wiki.model.BiTemporal.new(valid_from, tx_time),
+    )?
+    (new_eid, invalidated)
+}
+
+/// Returns prerequisite `NodeId`s connected via `SkillRequires` or `WorkflowStep`.
+pub fn HypergraphStore.prerequisites_of(s: HypergraphStore, proc_id: agent_wiki.model.NodeId) -> Vec<agent_wiki.model.NodeId> {
+    let reqs: Vec<agent_wiki.model.NodeId> = []
+    let .Some(inc) = s.incident_edges_view(proc_id) else { return reqs }
+    for i in 0..inc.len() {
+        if s.edge_view(inc[i]) is .Some(e) {
+            if e.kind is .SkillRequires | .WorkflowStep {
+                let is_proc = false
+                for p in e.participants {
+                    if p.node == proc_id && p.role == .Procedure { is_proc = true; break }
+                }
+                if is_proc {
+                    for p in e.participants {
+                        if p.node != proc_id && (p.role is .Precondition | .Context) && !reqs.contains(p.node) {
+                            reqs.push(p.node)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reqs
+}
+
+/// Returns pitfall `NodeId`s connected via `SkillFailsUnder`.
+pub fn HypergraphStore.pitfalls_of(s: HypergraphStore, proc_id: agent_wiki.model.NodeId) -> Vec<agent_wiki.model.NodeId> {
+    let pfs: Vec<agent_wiki.model.NodeId> = []
+    let .Some(inc) = s.incident_edges_view(proc_id) else { return pfs }
+    for i in 0..inc.len() {
+        if s.edge_view(inc[i]) is .Some(e) {
+            if e.kind == .SkillFailsUnder {
+                let is_proc = false
+                for p in e.participants {
+                    if p.node == proc_id && p.role == .Procedure { is_proc = true; break }
+                }
+                if is_proc {
+                    for p in e.participants {
+                        if p.node != proc_id && !pfs.contains(p.node) {
+                            pfs.push(p.node)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    pfs
+}
+
+/// Returns active `Newer` replacement targets via `Supersedes`.
+pub fn HypergraphStore.supersession_targets(s: HypergraphStore, older: agent_wiki.model.NodeId) -> Vec<agent_wiki.model.NodeId> {
+    let targets: Vec<agent_wiki.model.NodeId> = []
+    let .Some(inc) = s.incident_edges_view(older) else { return targets }
+    for i in 0..inc.len() {
+        if s.edge_view(inc[i]) is .Some(e) {
+            if e.kind == .Supersedes {
+                let is_older = false
+                for p in e.participants {
+                    if p.node == older && p.role == .Older { is_older = true; break }
+                }
+                if is_older {
+                    for p in e.participants {
+                        if p.role == .Newer && !targets.contains(p.node) {
+                            targets.push(p.node)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    targets
+}
+
+/// Archives all active/candidate nodes whose TTL `expires_at <= now`.
+pub fn HypergraphStore.sweep_expired(mut s: HypergraphStore, now: agent_wiki.model.Timestamp) -> Vec<agent_wiki.model.NodeId> {
+    let expired: Vec<agent_wiki.model.NodeId> = []
+    for i in 0..s.nodes.len() {
+        let is_exp = (s.nodes[i].status is .Active | .Candidate) && s.nodes[i].is_expired_at(now)
+        if is_exp {
+            s.nodes[i].status = .Archived
+            s.nodes[i].temporal.close_valid(now)
+            expired.push(s.nodes[i].id)
+        }
+    }
+    if !expired.is_empty() { s.revision += 1 }
+    expired
+}
+
+pub fn HypergraphStore.soft_forget_node(
+    mut s: HypergraphStore,
+    id: agent_wiki.model.NodeId,
+    reason: str,
+    now: agent_wiki.model.Timestamp,
+) -> bool fails { agent_wiki.WikiError } {
+    if !s.has_node(id) { fail agent_wiki.WikiError.NodeNotFound(id.raw) }
+    if s.nodes[id.slot()].immutable {
+        fail agent_wiki.WikiError.InvalidInput("cannot soft-forget immutable node ${id.label()}")
+    }
+    let clean = reason.trim()
+    let _ = s.with_node_mut(id) { mut n =>
+        n.forgotten_at = .Some(now)
+        if !clean.is_empty() { n.forget_reason = .Some(clean.clone()) }
+        n.version += 1
+    }
+    true
+}
+
+pub fn HypergraphStore.unforget_node(mut s: HypergraphStore, id: agent_wiki.model.NodeId) -> bool fails { agent_wiki.WikiError } {
+    if !s.has_node(id) { fail agent_wiki.WikiError.NodeNotFound(id.raw) }
+    let was = s.nodes[id.slot()].forgotten_at is .Some(_) || s.nodes[id.slot()].forget_after is .Some(_)
+    if !was { return false }
+    let _ = s.with_node_mut(id) { mut n =>
+        n.forgotten_at = .None
+        n.forget_after = .None
+        n.forget_reason = .None
+        n.version += 1
+    }
+    true
+}
+
+pub fn HypergraphStore.upsert_block(mut s: HypergraphStore, move blk: agent_wiki.model.CoreMemoryBlock) {
+    let key = blk.label.clone()
+    s.core_blocks.insert(move key, move blk)
+    s.revision += 1
+}
+
+pub fn HypergraphStore.record_log(mut s: HypergraphStore, ts: agent_wiki.model.Timestamp, op: str, title: str, summary: str) {
+    s.operation_log.push(LogEntry { timestamp: ts, op: op.clone(), title: title.clone(), summary: summary.clone() })
+    if s.operation_log.len() > 2000 {
+        s.operation_log.drop_front(s.operation_log.len() - 2000)
+    }
+}
+
+pub fn HypergraphStore.record_unresolved_link(mut s: HypergraphStore, source: agent_wiki.model.NodeId, target: str) {
+    let item = UnresolvedLink { source, target: target.clone() }
+    if !s.unresolved_links.contains(item) {
+        s.unresolved_links.push(move item)
+    }
+}
+
+pub fn HypergraphStore.is_node_revoked(s: HypergraphStore, id: agent_wiki.model.NodeId) -> bool {
+    s.revoked_nodes.contains(id)
+}
+
+/// Unified RBAC check honoring both per-node `AccessPolicy` AND `TeamRegistry` team membership
+/// (fixes `agent_wiki_rs`'s inconsistent team-RBAC enforcement across retrieval paths!).
+pub fn HypergraphStore.can_agent_read(s: HypergraphStore, id: agent_wiki.model.NodeId, agent_id: Option<str>) -> bool {
+    if s.is_node_revoked(id) { return false }
+    let .Some(n) = s.node_view(id) else { return false }
+    if n.access.can_read(agent_id) { return true }
+    if agent_id is .Some(aid) {
+        // Check `team:<team_id>` entries in allowed_agents or `extra_frontmatter["team_id"]`.
+        let allowed = n.access.allowed_agents.items_view()
+        for i in 0..allowed.len() {
+            let entry = allowed[i]
+            if entry.starts_with("team:") {
+                let tid: view str = entry[5..entry.len()]
+                if s.teams.is_team_member(tid, aid) { return true }
+            }
+        }
+        if n.extra_frontmatter.get_view("team_id") is .Some(tid) {
+            if s.teams.is_team_member(tid, aid) { return true }
+        }
+    }
+    false
+}
+
+test "dense hypergraph store insert link and exclusive edge" {
+    let s = HypergraphStore.new()
+    let t0 = agent_wiki.model.Timestamp.new(10)
+    let a = s.insert_raw_node(agent_wiki.model.NodeDraft.new(.Entity, "WalStore", "WAL engine", t0))
+    let b = s.insert_raw_node(agent_wiki.model.NodeDraft.new(.Entity, "DiskA", "Disk A", t0))
+    let c = s.insert_raw_node(agent_wiki.model.NodeDraft.new(.Entity, "DiskB", "Disk B", t0))
+    assert s.node_count() == 3
+    let (e1, inv1) = s.assert_exclusive_hyperedge(.FactRelation, "writes_to", a, b, 1.0, agent_wiki.model.Opinion.default_observed(), t0, t0)?
+    assert inv1.is_empty()
+    let t1 = agent_wiki.model.Timestamp.new(20)
+    let (e2, inv2) = s.assert_exclusive_hyperedge(.FactRelation, "writes_to", a, c, 1.0, agent_wiki.model.Opinion.default_observed(), t1, t1)?
+    assert inv2.len() == 1 && inv2[0] == e1
+    assert e2.raw == 2
+}

@@ -1,0 +1,235 @@
+namespace agent_wiki.retrieval
+
+/// Builds canonical `wiki://<scope>/<category>/<slug>` URI for any node.
+pub fn node_vfs_uri(node: agent_wiki.model.Node) -> str {
+    let scope = node.project_scope ?? "global"
+    let cat = match node.kind {
+        .Skill => "skills"
+        .Workflow => "workflows"
+        .WikiPage => "pages"
+        .Entity => "entities"
+        .Episode => "episodes"
+        .RawSource => "sources"
+        .Fact => "facts"
+    }
+    let slug = slugify_uri(node.title)
+    "wiki://$scope/$cat/$slug-${node.id.raw}"
+}
+
+priv fn slugify_uri(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let raw: [u8] = s
+    let prev_dash = false
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if std.text.is_ascii_alnum(b) {
+            out.push_byte(std.text.ascii_lower(b))
+            prev_dash = false
+        } else if !prev_dash && !out.is_empty() {
+            out.push_byte('-')
+            prev_dash = true
+        }
+        if out.len() >= 48 { break }
+    }
+    let res = out.to_str() catch { _ => "node" }
+    if res.is_empty() { "node" } else { res }
+}
+
+/// 2048-bit Bloom Filter (`32 x u64` = 256 bytes, 2 double-hashed probes) for O(1) VFS subtree pruning!
+pub struct VfsBloom2048 {
+    pub bits: Vec<u64>
+}
+
+pub fn VfsBloom2048.new() -> VfsBloom2048 {
+    VfsBloom2048 { bits: Vec.filled(32, 0) }
+}
+
+pub fn VfsBloom2048.insert_hash(mut bl: VfsBloom2048, h: u64) {
+    let b1 = h & 2047
+    let b2 = (h >> 11) & 2047
+    let b3 = (h >> 22) & 2047
+    bl.bits[b1 >> 6] = bl.bits[b1 >> 6] | (1 << (b1 & 63))
+    bl.bits[b2 >> 6] = bl.bits[b2 >> 6] | (1 << (b2 & 63))
+    bl.bits[b3 >> 6] = bl.bits[b3 >> 6] | (1 << (b3 & 63))
+}
+
+pub fn VfsBloom2048.might_contain_hash(bl: VfsBloom2048, h: u64) -> bool {
+    let b1 = h & 2047
+    let b2 = (h >> 11) & 2047
+    let b3 = (h >> 22) & 2047
+    (((bl.bits[b1 >> 6] >> (b1 & 63)) & 1) != 0)
+        && (((bl.bits[b2 >> 6] >> (b2 & 63)) & 1) != 0)
+        && (((bl.bits[b3 >> 6] >> (b3 & 63)) & 1) != 0)
+}
+
+pub fn VfsBloom2048.or_with(mut dst: VfsBloom2048, src: VfsBloom2048) {
+    for i in 0..32u64 { dst.bits[i] = dst.bits[i] | src.bits[i] }
+}
+
+pub struct VfsDirNode {
+    pub path: str
+    pub bloom: VfsBloom2048
+    pub child_dirs: Vec<u64>
+    pub leaf_nodes: Vec<agent_wiki.model.NodeId>
+}
+
+pub struct VfsSearchResult {
+    pub hits: Vec<(agent_wiki.model.NodeId, str, f64)>
+    pub dirs_visited: u64
+    pub subtrees_pruned: u64
+    pub trajectory: Vec<str>
+}
+
+/// Bloom-Accelerated Hierarchical `wiki://` Virtual Filesystem Tree!
+pub struct WikiVfsIndex {
+    pub built_revision: u64
+    pub dirs: Vec<VfsDirNode>
+    pub path_to_dir: Map<str, u64>
+}
+
+pub fn WikiVfsIndex.new() -> WikiVfsIndex {
+    WikiVfsIndex { built_revision: 0, dirs: [], path_to_dir: Map.new() }
+}
+
+priv fn WikiVfsIndex.get_or_create_dir(mut vfs: WikiVfsIndex, path: str, parent_idx: Option<u64>) -> u64 {
+    if vfs.path_to_dir.lookup(path) is .Some(id) { return id }
+    let id = vfs.dirs.len()
+    vfs.dirs.push(VfsDirNode { path: path.clone(), bloom: VfsBloom2048.new(), child_dirs: [], leaf_nodes: [] })
+    vfs.path_to_dir.insert(path.clone(), id)
+    if parent_idx is .Some(p) {
+        if !vfs.dirs[p].child_dirs.contains(id) { vfs.dirs[p].child_dirs.push(id) }
+    }
+    id
+}
+
+pub fn WikiVfsIndex.sync(mut vfs: WikiVfsIndex, store: agent_wiki.graph.HypergraphStore) {
+    if vfs.built_revision == store.revision && !vfs.dirs.is_empty() { return }
+    vfs.dirs.clear()
+    vfs.path_to_dir.clear()
+    let root = vfs.get_or_create_dir("wiki://", .None)
+    let tok_buf = std.bytes.Bytes.with_capacity(32)
+
+    for node in store.nodes {
+        if node.status != .Active { continue }
+        let scope = node.project_scope ?? "global"
+        let cat = match node.kind {
+            .Skill => "skills"
+            .Workflow => "workflows"
+            .WikiPage => "pages"
+            .Entity => "entities"
+            .Episode => "episodes"
+            .RawSource => "sources"
+            .Fact => "facts"
+        }
+        let d_scope = vfs.get_or_create_dir("wiki://$scope", .Some(root))
+        let d_cat = vfs.get_or_create_dir("wiki://$scope/$cat", .Some(d_scope))
+        // Optional sub-directory from first tag for deep-4 VFS pruning!
+        let leaf_dir = if !node.tags.is_empty() {
+            vfs.get_or_create_dir("wiki://$scope/$cat/${node.tags[0]}", .Some(d_cat))
+        } else {
+            d_cat
+        }
+        vfs.dirs[leaf_dir].leaf_nodes.push(node.id)
+
+        // Stamp token hashes into leaf dir Bloom filter.
+        let bl = VfsBloom2048.new()
+        for_each_token_bytes_with_buf(node.title, mut tok_buf) { bs => bl.insert_hash(fnv1a_64_bytes(bs)) }
+        for_each_token_bytes_with_buf(node.content.digest, mut tok_buf) { bs => bl.insert_hash(fnv1a_64_bytes(bs)) }
+        for tg in node.tags {
+            for_each_token_bytes_with_buf(tg, mut tok_buf) { bs => bl.insert_hash(fnv1a_64_bytes(bs)) }
+        }
+        vfs.dirs[leaf_dir].bloom.or_with(bl)
+        vfs.dirs[d_cat].bloom.or_with(bl)
+        vfs.dirs[d_scope].bloom.or_with(bl)
+        vfs.dirs[root].bloom.or_with(bl)
+    }
+    vfs.built_revision = store.revision
+}
+
+/// Top-down recursive Bloom-pruned search over `wiki://` returning audited trajectory + pruned count!
+pub fn WikiVfsIndex.search(
+    mut vfs: WikiVfsIndex,
+    store: agent_wiki.graph.HypergraphStore,
+    query: str,
+    top_k: u64,
+    agent_id: Option<str>,
+) -> VfsSearchResult {
+    vfs.sync(store)
+    if vfs.dirs.is_empty() {
+        return VfsSearchResult { hits: [], dirs_visited: 0, subtrees_pruned: 0, trajectory: [] }
+    }
+    let q_hashes: Vec<u64> = []
+    for_each_token_bytes(query) { bs =>
+        let h = fnv1a_64_bytes(bs)
+        if !q_hashes.contains(h) { q_hashes.push(h) }
+    }
+    if q_hashes.is_empty() {
+        return VfsSearchResult { hits: [], dirs_visited: 0, subtrees_pruned: 0, trajectory: [] }
+    }
+
+    let dirs_visited: u64 = 0
+    let subtrees_pruned: u64 = 0
+    let trajectory: Vec<str> = []
+    let cand_ids: Vec<agent_wiki.model.NodeId> = []
+    let stack: Vec<u64> = [0]
+
+    while (try stack.pop()) is .Ok(di) {
+        dirs_visited += 1
+        let d = vfs.dirs[di]
+        trajectory.push("visit:${d.path}")
+        for nid in d.leaf_nodes {
+            if store.can_agent_read(nid, agent_id) { cand_ids.push(nid) }
+        }
+        for c_idx in d.child_dirs {
+            let cd = vfs.dirs[c_idx]
+            let hit_any = false
+            for h in q_hashes {
+                if cd.bloom.might_contain_hash(h) { hit_any = true; break }
+            }
+            if hit_any {
+                stack.push(c_idx)
+            } else {
+                subtrees_pruned += 1
+                trajectory.push("prune:${cd.path}")
+            }
+        }
+    }
+
+    let scored: Vec<(agent_wiki.model.NodeId, str, f64)> = []
+    for nid in cand_ids {
+        if store.node_view(nid) is .Some(n) {
+            let matched: u64 = 0
+            let seen: Vec<u64> = []
+            for_each_token_bytes("${n.title} ${n.content.digest}") { bs =>
+                let h = fnv1a_64_bytes(bs)
+                if q_hashes.contains(h) && !seen.contains(h) {
+                    seen.push(h)
+                    matched += 1
+                }
+            }
+            if matched > 0 {
+                let sc = matched.to_f64() / q_hashes.len().to_f64()
+                scored.push((nid, node_vfs_uri(n), sc))
+            }
+        }
+    }
+    scored.sort_by { a, b =>
+        if b.2 > a.2 { .Greater } else if b.2 < a.2 { .Less } else { .Equal }
+    }
+    if scored.len() > top_k { scored.truncate(top_k) }
+    VfsSearchResult { hits: scored, dirs_visited, subtrees_pruned, trajectory }
+}
+
+test "wiki:// bloom-2048 VFS prunes disjoint subtrees and locates exact leaf URI" {
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let _ = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Skill, "Postgres WAL Vacuum", "Reclaim transaction wraparound space", now).with_tags(["postgres"]))
+    let _ = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Skill, "Kubernetes Pod Eviction", "Drain tainted worker nodes", now).with_tags(["k8s"]))
+    let _ = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, "OAuth PKCE Rotation", "Refresh signing keys hourly", now).with_tags(["auth"]))
+    let _ = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.WikiPage, "CSS Grid Layout", "Responsive sidebar breakpoints", now).with_tags(["frontend"]))
+
+    let vfs = WikiVfsIndex.new()
+    let res = vfs.search(store, "postgres wal vacuum", 5, .None)
+    assert !res.hits.is_empty() && res.hits[0].0.raw == 1
+    assert res.subtrees_pruned >= 3
+}

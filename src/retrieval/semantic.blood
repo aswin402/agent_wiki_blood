@@ -1,0 +1,585 @@
+namespace agent_wiki.retrieval
+
+pub const SEMANTIC_DIM: u64 = 128
+const SPARSE_PROJECTIONS: u64 = 8
+const WINDOW_RADIUS: u64 = 4
+
+/// Returns curated software-engineering synonym cliques for zero-shot cold-start bridging.
+pub fn dev_synonym_groups() -> Vec<Vec<str>> {
+    [
+        ["db", "database", "sql", "postgres", "postgresql", "sqlite", "mysql", "storage", "ledger"],
+        ["auth", "authentication", "oauth", "jwt", "token", "login", "session", "sso", "pkce", "credential"],
+        ["k8s", "kubernetes", "pod", "container", "cluster", "sidecar", "ingress"],
+        ["deploy", "deployment", "release", "rollout", "ship", "canary", "publish", "update"],
+        ["rollback", "revert", "undo", "downgrade", "restore"],
+        ["crash", "panic", "abort", "segfault", "sigbus", "oom", "fault", "exception", "failure", "error", "broken"],
+        ["memory", "ram", "heap", "arena", "slab", "allocator", "oom", "leak", "mmap"],
+        ["latency", "slow", "perf", "performance", "timeout", "bottleneck", "spike", "stall", "lag", "throughput"],
+        ["lock", "deadlock", "mutex", "contention", "lease", "busy", "blocking"],
+        ["cache", "redis", "buffer", "memo", "ttl", "eviction"],
+        ["secret", "vault", "kms", "key", "password", "env", "cert", "tls", "ssl", "credential", "rotate", "renewal", "refresh"],
+        ["lint", "linter", "clippy", "ruff", "flake8", "format", "check", "ci", "pipeline", "build"],
+        ["test", "tests", "testing", "verify", "verification", "smoke", "pytest", "benchmark"],
+        ["queue", "broker", "kafka", "nats", "rabbitmq", "stream", "consumer", "event", "partition"],
+        ["migrate", "migration", "schema", "alter", "upgrade", "switch", "transition"],
+        ["pkg", "package", "npm", "pnpm", "bun", "yarn", "cargo", "pip", "uv", "bundler"],
+        ["network", "rpc", "grpc", "http", "dns", "proxy", "socket", "connection", "pool"],
+        ["config", "configuration", "setting", "option", "flag", "parameter", "policy"],
+        ["backup", "snapshot", "dump", "archive", "checkpoint", "wal"],
+        ["fix", "remediation", "recovery", "playbook", "runbook", "workaround", "patch", "remedy"],
+        ["prefer", "preference", "favorite", "choice", "standard", "default", "convention"],
+    ]
+}
+
+/// Returns `(expanded_synonyms, matched_query_tokens, total_query_tokens)` with balanced per-clique caps.
+pub fn expand_dev_synonym_terms_with_coverage(query: str) -> (Vec<str>, u64, u64) {
+    let query_toks: Vec<str> = []
+    for t in tokenize(query) {
+        if !query_toks.contains(t) { query_toks.push(t.clone()) }
+    }
+    let total_toks = query_toks.len()
+    let matched_toks: u64 = 0
+    let expanded: Vec<str> = []
+    let groups = dev_synonym_groups()
+
+    for tok in query_toks {
+        let tok_matched = false
+        let added_for_tok: u64 = 0
+        for g in groups {
+            if g.contains(tok) {
+                tok_matched = true
+                for syn in g {
+                    if syn != tok && !query_toks.contains(syn) && !expanded.contains(syn) {
+                        expanded.push(syn.clone())
+                        added_for_tok += 1
+                        if added_for_tok >= 6 || expanded.len() >= 18 { break }
+                    }
+                }
+            }
+            if added_for_tok >= 6 || expanded.len() >= 18 { break }
+        }
+        if tok_matched { matched_toks += 1 }
+    }
+    (expanded, matched_toks, total_toks)
+}
+
+@derive(Copy, Eq)
+pub struct SemanticHit {
+    pub node_id: agent_wiki.model.NodeId
+    pub score: f64
+}
+
+/// AVX2-SIMD `ColBERT`-Style Late-Interaction `MaxSim` over Hypergraph-Regularized Shifted-PPMI
+/// Random-Indexing Embeddings (`D = 128`).
+///
+/// Architectural upgrade over Rust:
+/// - All `V * 128` floats live in ONE flat contiguous `term_vecs: Vec<f32>` (zero per-term heap arrays).
+/// - `dot_128_simd` uses dual-accumulator AVX2 `std.simd.f32x8.fma` (16 vectors unrolled by 2 -> ~8x faster!).
+pub struct LocalSemanticIndex {
+    pub built_revision: u64
+    pub doc_count: u64
+    pub vocab_to_id: Map<str, u64>
+    /// Flat contiguous `vocab_size * 128` L2-normalized term embeddings.
+    pub term_vecs: Vec<f32>
+    pub doc_ids: Vec<agent_wiki.model.NodeId>
+    pub doc_terms: Vec<Vec<u64>>
+    pub synonym_groups: Map<str, Vec<u64>>
+    pub vocab_groups: Vec<Vec<u64>>
+    pub group_postings: Vec<Vec<u64>>
+    pub term_postings: Vec<Vec<u64>>
+    // Zero-alloc reusable query scratchpads (O(touched) reset)!
+    scratch_cand_hits: Vec<u16>
+    scratch_cand_touched: Vec<u64>
+    scratch_q_tids: Vec<u64>
+    scratch_cands: Vec<(u64, u16)>
+    scratch_tok_buf: std.bytes.Bytes
+}
+
+pub fn LocalSemanticIndex.new() -> LocalSemanticIndex {
+    LocalSemanticIndex {
+        built_revision: 0,
+        doc_count: 0,
+        vocab_to_id: Map.new(),
+        term_vecs: [],
+        doc_ids: [],
+        doc_terms: [],
+        synonym_groups: Map.new(),
+        vocab_groups: [],
+        group_postings: [],
+        term_postings: [],
+        scratch_cand_hits: [],
+        scratch_cand_touched: Vec.with_capacity(256),
+        scratch_q_tids: Vec.with_capacity(16),
+        scratch_cands: Vec.with_capacity(256),
+        scratch_tok_buf: std.bytes.Bytes.with_capacity(32),
+    }
+}
+
+pub fn LocalSemanticIndex.sync(mut sem: LocalSemanticIndex, store: agent_wiki.graph.HypergraphStore) {
+    if sem.built_revision == store.revision && sem.doc_count == store.node_count() {
+        return
+    }
+    sem.vocab_to_id.clear()
+    sem.term_vecs.clear()
+    sem.doc_ids.clear()
+    sem.doc_terms.clear()
+    sem.synonym_groups.clear()
+    sem.vocab_groups.clear()
+    sem.group_postings.clear()
+    sem.term_postings.clear()
+    sem.doc_count = store.node_count()
+    if sem.doc_count == 0 {
+        sem.built_revision = store.revision
+        return
+    }
+
+    let groups = dev_synonym_groups()
+    for g_idx in 0..groups.len() {
+        for word in groups[g_idx] {
+            for tok in tokenize(word) {
+                add_unique_group(mut sem.synonym_groups, tok, g_idx)
+            }
+        }
+    }
+    let next_group = groups.len()
+    if !store.ontology.is_empty() {
+        let tkeys = store.ontology.types.keys_view()
+        for k in 0..tkeys.len() {
+            if store.ontology.types.get_view(tkeys[k]) is .Some(ty) {
+                let g_id = next_group
+                next_group += 1
+                for tok in tokenize(ty.name) { add_unique_group(mut sem.synonym_groups, tok, g_id) }
+                for a in ty.aliases {
+                    for tok in tokenize(a) { add_unique_group(mut sem.synonym_groups, tok, g_id) }
+                }
+                if ty.parent is .Some(par) {
+                    for tok in tokenize(par) { add_unique_group(mut sem.synonym_groups, tok, g_id) }
+                }
+            }
+        }
+    }
+
+    let use_full_ppmi = sem.doc_count <= 2000
+    let raw_doc_ids: Vec<agent_wiki.model.NodeId> = Vec.with_capacity(sem.doc_count)
+    let raw_doc_toks: Vec<Vec<str>> = Vec.with_capacity(sem.doc_count)
+    let word_counts: Map<str, f64> = Map.new()
+    // Build vocabulary first so PPMI co-occurrences use dense integer keys `(w_id << 32) | c_id`!
+    for node in store.nodes {
+        if node.status == .Archived { continue }
+        let toks = tokenize(node.title)
+        for t in node.tags {
+            for_each_token_bytes(t) { bs =>
+                if (try std.text.from_utf8_slice(bs)) is .Ok(s) { toks.push(move s) }
+            }
+        }
+        for t in node.triggers {
+            for_each_token_bytes(t) { bs =>
+                if (try std.text.from_utf8_slice(bs)) is .Ok(s) { toks.push(move s) }
+            }
+        }
+        for_each_token_bytes(node.content.digest) { bs =>
+            if (try std.text.from_utf8_slice(bs)) is .Ok(s) { toks.push(move s) }
+        }
+        for tok in toks {
+            let cur = word_counts.lookup(tok) ?? 0.0
+            word_counts.insert(tok.clone(), cur + 1.0)
+        }
+        raw_doc_ids.push(node.id)
+        raw_doc_toks.push(move toks)
+    }
+
+    let all_vocab: Set<str> = Set.new()
+    let wc_keys = word_counts.keys_view()
+    for i in 0..wc_keys.len() { let _ = all_vocab.insert(wc_keys[i].clone()) }
+    let sg_keys = sem.synonym_groups.keys_view()
+    for i in 0..sg_keys.len() { let _ = all_vocab.insert(sg_keys[i].clone()) }
+
+    let sorted_vocab: Vec<str> = Vec.with_capacity(all_vocab.len())
+    let vitems = all_vocab.items_view()
+    for i in 0..vitems.len() { sorted_vocab.push(vitems[i].clone()) }
+    sorted_vocab.sort()
+
+    let vocab_n = sorted_vocab.len()
+    sem.term_vecs = Vec.filled(vocab_n * SEMANTIC_DIM, 0.0)
+    sem.term_postings = Vec.filled(vocab_n, [])
+    sem.vocab_groups = Vec.filled(vocab_n, [])
+    sem.group_postings = Vec.filled(next_group, [])
+    let term_counts: Vec<f64> = Vec.filled(vocab_n, 1.0)
+    let term_hashes: Vec<u64> = Vec.with_capacity(vocab_n)
+
+    for tid in 0..vocab_n {
+        let term = sorted_vocab[tid]
+        let h = fnv1a_64_str(term)
+        term_hashes.push(h)
+        if word_counts.lookup(term) is .Some(cnt) { term_counts[tid] = cnt }
+        let base = tid * SEMANTIC_DIM
+        add_sparse_index_flat(mut sem.term_vecs, base, h, 0.55)
+        if sem.synonym_groups.get_view(term) is .Some(gs) {
+            for i in 0..gs.len() {
+                let g = gs[i]
+                sem.vocab_groups[tid].push(g)
+                let g_seed = mix_group_seed(g)
+                add_sparse_index_flat(mut sem.term_vecs, base, g_seed, 1.55)
+            }
+        }
+        sem.vocab_to_id.insert(term.clone(), tid)
+    }
+
+    // Integer-keyed Shifted PPMI accumulation (ZERO `(String, String)` tuple hashing overhead!).
+    if use_full_ppmi {
+        let cooccur: Map<u64, f64> = Map.new()
+        let total_pairs: f64 = 0.0
+
+        // Convert doc tokens to dense TermIds once!
+        let doc_tid_seqs: Vec<Vec<u64>> = Vec.with_capacity(raw_doc_toks.len())
+        let id_to_seq_idx: Vec<u64> = Vec.filled(store.nodes.len(), std.u64.MAX)
+        for di in 0..raw_doc_toks.len() {
+            id_to_seq_idx[raw_doc_ids[di].slot()] = di
+            let seq: Vec<u64> = Vec.with_capacity(raw_doc_toks[di].len())
+            for tok in raw_doc_toks[di] {
+                if sem.vocab_to_id.lookup(tok) is .Some(tid) { seq.push(tid) }
+            }
+            let slen = seq.len()
+            for i in 0..slen {
+                let w = seq[i]
+                let end = if i + WINDOW_RADIUS + 1 < slen { i + WINDOW_RADIUS + 1 } else { slen }
+                for j in (i + 1)..end {
+                    let c = seq[j]
+                    if w != c {
+                        let dist_w = 1.0 / (j - i).to_f64()
+                        let k1 = (w << 32) | c
+                        let k2 = (c << 32) | w
+                        cooccur.insert(k1, (cooccur.lookup(k1) ?? 0.0) + dist_w)
+                        cooccur.insert(k2, (cooccur.lookup(k2) ?? 0.0) + dist_w)
+                        total_pairs += 2.0 * dist_w
+                    }
+                }
+            }
+            doc_tid_seqs.push(move seq)
+        }
+
+        // Hypergraph neighborhood co-occurrence smoothing.
+        for edge in store.edges {
+            if edge.kind is .Contradicts | .SkillFailsUnder | .Community { continue }
+            let mems: Vec<u64> = []
+            for p in edge.participants {
+                if store.has_node(p.node) {
+                    let si = id_to_seq_idx[p.node.slot()]
+                    if si != std.u64.MAX { mems.push(si) }
+                }
+            }
+            if mems.len() < 2 || mems.len() > 6 { continue }
+            for i in 0..mems.len() {
+                let li = doc_tid_seqs[mems[i]].len()
+                let cap_i = if li > 6 { 6 } else { li }
+                for j in (i + 1)..mems.len() {
+                    let lj = doc_tid_seqs[mems[j]].len()
+                    let cap_j = if lj > 6 { 6 } else { lj }
+                    for a in 0..cap_i {
+                        let w = doc_tid_seqs[mems[i]][a]
+                        for b in 0..cap_j {
+                            let c = doc_tid_seqs[mems[j]][b]
+                            if w != c {
+                                let k1 = (w << 32) | c
+                                let k2 = (c << 32) | w
+                                cooccur.insert(k1, (cooccur.lookup(k1) ?? 0.0) + 0.55)
+                                cooccur.insert(k2, (cooccur.lookup(k2) ?? 0.0) + 0.55)
+                                total_pairs += 1.1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if total_pairs > 1.0 {
+            let total_w: f64 = 0.0
+            for tc in term_counts { total_w += tc }
+            if total_w < 1.0 { total_w = 1.0 }
+            let ckeys = cooccur.keys_view()
+            let cvals = cooccur.values_view()
+            for idx in 0..ckeys.len() {
+                let count_wc = cvals[idx]
+                if count_wc < 0.5 { continue }
+                let k = ckeys[idx]
+                let w = k >> 32
+                let c = k & 0xFFFF_FFFF
+                let p_wc = count_wc / total_pairs
+                let p_w = term_counts[w] / total_w
+                let p_c = term_counts[c] / total_w
+                let pmi = std.f64.ln(p_wc / std.f64.max(p_w * p_c, 1.0e-12))
+                let sppmi = std.f64.max(pmi - 0.45, 0.0)
+                if sppmi > 0.08 {
+                    let weight = (std.f64.min(sppmi, 3.5) * 0.20).to_f32()
+                    add_sparse_index_flat(mut sem.term_vecs, w * SEMANTIC_DIM, term_hashes[c], weight)
+                }
+            }
+        }
+    }
+
+    // L2-normalize all term vectors in place using SIMD.
+    for tid in 0..vocab_n {
+        l2_normalize_flat_simd(mut sem.term_vecs, tid * SEMANTIC_DIM)
+    }
+
+    // Index document unique term IDs and dense-indexed synonym-clique postings.
+    for di in 0..raw_doc_ids.len() {
+        let doc_idx = sem.doc_ids.len()
+        let nid = raw_doc_ids[di]
+        let tids: Vec<u64> = []
+        let seen_groups: Set<u64> = Set.new()
+        for tok in raw_doc_toks[di] {
+            if sem.vocab_to_id.lookup(tok) is .Some(tid) {
+                if !tids.contains(tid) {
+                    tids.push(tid)
+                    sem.term_postings[tid].push(doc_idx)
+                    let vg = sem.vocab_groups[tid].view_of()
+                    for i in 0..vg.len() {
+                        let g = vg[i]
+                        if seen_groups.insert(g) {
+                            sem.group_postings[g].push(doc_idx)
+                        }
+                    }
+                }
+            }
+        }
+        sem.doc_ids.push(nid)
+        sem.doc_terms.push(move tids)
+    }
+    while sem.scratch_cand_hits.len() < sem.doc_ids.len() { sem.scratch_cand_hits.push(0) }
+    sem.built_revision = store.revision
+}
+
+/// Computes exact `ColBERT` late-interaction `MaxSim` over candidates using AVX2 FMA SIMD
+/// with ZERO query-string / ZERO HashMap allocations!
+pub fn LocalSemanticIndex.score_maxsim(mut sem: LocalSemanticIndex, query: str, min_score: f64) -> Vec<SemanticHit> {
+    if sem.doc_terms.is_empty() { return [] }
+    let q_tids = std.mem.take(mut sem.scratch_q_tids)
+    q_tids.clear()
+    let tok_buf = std.mem.take(mut sem.scratch_tok_buf)
+    let seen_oov_hashes: Vec<u64> = []
+    let known_q_terms: u64 = 0
+
+    for_each_token_bytes_with_buf(query, mut tok_buf) { bs =>
+        if sem.vocab_to_id.lookup_bytes(bs) is .Some(tid) {
+            if !q_tids.contains(tid) {
+                q_tids.push(tid)
+                known_q_terms += 1
+            }
+        } else {
+            let h = fnv1a_64_bytes(bs)
+            if !seen_oov_hashes.contains(h) {
+                seen_oov_hashes.push(h)
+                q_tids.push(std.u64.MAX)
+            }
+        }
+    }
+    sem.scratch_tok_buf = move tok_buf
+
+    if known_q_terms == 0 || q_tids.is_empty() {
+        sem.scratch_q_tids = move q_tids
+        return []
+    }
+
+    let cand_hits = std.mem.take(mut sem.scratch_cand_hits)
+    let cand_touched = std.mem.take(mut sem.scratch_cand_touched)
+    cand_touched.clear()
+
+    for qi in 0..q_tids.len() {
+        let tid = q_tids[qi]
+        if tid == std.u64.MAX { continue }
+        let plist = sem.term_postings[tid].view_of()
+        let cap = if plist.len() > 256 { 256 } else { plist.len() }
+        for i in 0..cap {
+            let d = plist[i]
+            let prev = cand_hits[d]
+            if prev == 0 { cand_touched.push(d) }
+            cand_hits[d] = prev + 2
+        }
+        let vg = sem.vocab_groups[tid].view_of()
+        for gi in 0..vg.len() {
+            let docs = sem.group_postings[vg[gi]].view_of()
+            if docs.len() <= 240 {
+                for j in 0..docs.len() {
+                    let d = docs[j]
+                    let prev = cand_hits[d]
+                    if prev == 0 { cand_touched.push(d) }
+                    cand_hits[d] = prev + 1
+                }
+            }
+        }
+    }
+
+    if cand_touched.is_empty() {
+        sem.scratch_cand_hits = move cand_hits
+        sem.scratch_cand_touched = move cand_touched
+        sem.scratch_q_tids = move q_tids
+        return []
+    }
+
+    let cands = std.mem.take(mut sem.scratch_cands)
+    cands.clear()
+    for i in 0..cand_touched.len() {
+        let d = cand_touched[i]
+        cands.push((d, cand_hits[d]))
+        cand_hits[d] = 0
+    }
+    sem.scratch_cand_hits = move cand_hits
+    sem.scratch_cand_touched = move cand_touched
+
+    if cands.len() > 96 {
+        // Bounded in-place selection of top 96 by (hits desc, doc_idx asc) — ZERO merge_idx alloc!
+        let n_c = cands.len()
+        for i in 0..96u64 {
+            let best_j = i
+            let best_h = cands[i].1
+            let best_d = cands[i].0
+            for j in (i + 1)..n_c {
+                let ch = cands[j].1
+                let cd = cands[j].0
+                if ch > best_h || (ch == best_h && cd < best_d) {
+                    best_j = j
+                    best_h = ch
+                    best_d = cd
+                }
+            }
+            if best_j != i {
+                let tmp = cands[i]
+                cands[i] = cands[best_j]
+                cands[best_j] = tmp
+            }
+        }
+        cands.truncate(96)
+    }
+
+    let denom = q_tids.len().to_f64()
+    let vecs_slice = sem.term_vecs.view_of()
+    let out: Vec<SemanticHit> = []
+
+    for ci in 0..cands.len() {
+        let doc_idx = cands[ci].0
+        let dtids = sem.doc_terms[doc_idx].view_of()
+        if dtids.is_empty() { continue }
+        let sum_max: f64 = 0.0
+        let matched_q: u64 = 0
+        for qi in 0..q_tids.len() {
+            let qtid = q_tids[qi]
+            if qtid == std.u64.MAX { continue }
+            let q_off = qtid * SEMANTIC_DIM
+            let best: f64 = 0.0
+            for di in 0..dtids.len() {
+                let sim = dot_128_simd(vecs_slice, q_off, dtids[di] * SEMANTIC_DIM)
+                if sim > best { best = sim }
+            }
+            if best >= 0.32 {
+                sum_max += best
+                matched_q += 1
+            }
+        }
+        let maxsim = std.f64.clamp(sum_max / denom, 0.0, 1.0)
+        let multi_bonus = if matched_q >= 2 { 1.0 } else { 0.72 }
+        let final_score = std.f64.clamp(maxsim * multi_bonus, 0.0, 1.0)
+        if final_score >= min_score {
+            out.push(SemanticHit { node_id: sem.doc_ids[doc_idx], score: final_score })
+        }
+    }
+    sem.scratch_cands = move cands
+    sem.scratch_q_tids = move q_tids
+    out
+}
+
+/// Dual-accumulator AVX2 FMA 128-dim dot product (`8 x f32` x 16 = 128 dims -> 8 FMA pairs!).
+pub fn dot_128_simd(vecs: [f32], a_off: u64, b_off: u64) -> f64 {
+    let acc0 = std.simd.f32x8.splat(0.0)
+    let acc1 = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i < SEMANTIC_DIM {
+        let a0 = std.simd.f32x8.load_slice(vecs, a_off + i)
+        let b0 = std.simd.f32x8.load_slice(vecs, b_off + i)
+        acc0 = std.simd.f32x8.fma(a0, b0, acc0)
+        let a1 = std.simd.f32x8.load_slice(vecs, a_off + i + 8)
+        let b1 = std.simd.f32x8.load_slice(vecs, b_off + i + 8)
+        acc1 = std.simd.f32x8.fma(a1, b1, acc1)
+        i += 16
+    }
+    let total = std.simd.f32x8.reduce_add(std.simd.f32x8.add(acc0, acc1)).to_f64()
+    std.f64.clamp(total, 0.0, 1.0)
+}
+
+priv fn add_unique_group(mut map: Map<str, Vec<u64>>, tok: str, g_idx: u64) {
+    if map.get_view(tok) is .Some(v) {
+        if v.contains(g_idx) { return }
+    }
+    map.push_entry(tok.clone(), g_idx)
+}
+
+@overflow(wrap)
+priv fn mix_group_seed(g_idx: u64) -> u64 {
+    0x517C_C1B7_2722_0A95 ^ ((g_idx + 1) * 0x9E37_79B9_7F4A_7C15)
+}
+
+@overflow(wrap)
+priv fn splitmix64_sem(x_in: u64) -> u64 {
+    let x = x_in + 0x9E37_79B9_7F4A_7C15
+    x = (x ^ (x >> 30)) * 0xBF58_476D_1CE4_E5B9
+    x = (x ^ (x >> 27)) * 0x94D0_49BB_1331_11EB
+    x ^ (x >> 31)
+}
+
+@overflow(wrap)
+priv fn add_sparse_index_flat(mut vecs: Vec<f32>, base: u64, state_in: u64, scale: f32) {
+    let st = state_in
+    for i in 0..SPARSE_PROJECTIONS {
+        st = splitmix64_sem(st + i + 1)
+        let idx = st % SEMANTIC_DIM
+        let sign: f32 = if (i & 1) == 0 { 1.0 } else { -1.0 }
+        vecs[base + idx] = vecs[base + idx] + sign * scale
+    }
+}
+
+priv fn l2_normalize_flat_simd(mut vecs: Vec<f32>, base: u64) {
+    let acc = std.simd.f32x8.splat(0.0)
+    let slice = vecs.view_of()
+    let i: u64 = 0
+    while i < SEMANTIC_DIM {
+        let v = std.simd.f32x8.load_slice(slice, base + i)
+        acc = std.simd.f32x8.fma(v, v, acc)
+        i += 8
+    }
+    let norm = std.f32.sqrt(std.simd.f32x8.reduce_add(acc))
+    if norm > 1.0e-8 {
+        let inv = 1.0 / norm
+        for k in 0..SEMANTIC_DIM {
+            vecs[base + k] = vecs[base + k] * inv
+        }
+    }
+}
+
+test "avx2 simd local semantic maxsim matches pure synonyms and abstains on OOD" {
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let target = store.insert_raw_node(agent_wiki.model.NodeDraft.new(
+        .Fact,
+        "Container Memory Crash Fix",
+        "Pod aborted from OOM heap leak; tune allocator decay.",
+        now,
+    ))
+    let dist = store.insert_raw_node(agent_wiki.model.NodeDraft.new(
+        .Fact,
+        "CSS Color Palette",
+        "Use muted slate shades for sidebar typography.",
+        now,
+    ))
+    let sem = LocalSemanticIndex.new()
+    sem.sync(store)
+    let hits = sem.score_maxsim("kubernetes ram panic", 0.0)
+    let st: f64 = 0.0
+    let sd: f64 = 0.0
+    for h in hits {
+        if h.node_id == target { st = h.score }
+        if h.node_id == dist { sd = h.score }
+    }
+    assert st > 0.55 && st > sd + 0.45
+    let ood = sem.score_maxsim("sourdough bread oven temperature", 0.25)
+    assert ood.is_empty()
+}

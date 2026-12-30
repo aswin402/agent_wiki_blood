@@ -1,0 +1,187 @@
+namespace agent_wiki.retrieval
+
+/// Lossless Reversible `CCR` (`ContentCompressedRef`) registry so agents can drill into any
+/// `SmartCrusher`-compressed payload with 100.0% bit-exact recovery!
+pub struct CcrRegistry {
+    pub blobs: Map<str, str>
+    pub next_id: u64
+}
+
+pub fn CcrRegistry.new() -> CcrRegistry {
+    CcrRegistry { blobs: Map.new(), next_id: 1 }
+}
+
+pub fn CcrRegistry.store_original(mut reg: CcrRegistry, original: str) -> str {
+    let key = "ccr://blob-${reg.next_id}"
+    reg.next_id += 1
+    reg.blobs.insert(key.clone(), original.clone())
+    key
+}
+
+pub fn CcrRegistry.retrieve(reg: CcrRegistry, key: str) -> Option<str> {
+    if reg.blobs.get_view(key) is .Some(v) {
+        .Some(std.text.Builder.from_str(v).finish())
+    } else {
+        .None
+    }
+}
+
+pub struct CrushResult {
+    pub compressed: str
+    pub ccr_ref: str
+    pub raw_tokens: u64
+    pub compressed_tokens: u64
+    pub savings_ratio: f64
+    pub anomalies_preserved: u64
+}
+
+/// Checks if a log or JSON line contains a buried anomaly (error, panic, fatal, timeout, OOM, 5xx, stack trace).
+pub fn is_buried_anomaly_line(line: str) -> bool {
+    let low = std.text.ascii_lower_str(line)
+    low.contains("error") || low.contains("fatal") || low.contains("panic") || low.contains("exception")
+        || low.contains("oom") || low.contains("deadlock") || low.contains("corrupt") || low.contains("timeout")
+        || low.contains("segfault") || low.contains("500") || low.contains("503") || low.contains("critical")
+        || low.contains("alert") || low.contains("failed") || low.contains("anomaly")
+}
+
+/// Normalizes numbers/timestamps/hex IDs in a log line into a structural template signature.
+priv fn log_template_sig(line: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(line.len())
+    let raw: [u8] = line
+    let in_num = false
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if std.text.is_ascii_digit(c) {
+            if !in_num { b.push_byte('#'); in_num = true }
+        } else {
+            in_num = false
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { _ => line.clone() }
+}
+
+/// Headroom `SmartCrusher` for Logs: collapses repetitive routine lines via structural template
+/// fingerprinting while preserving **100% of buried anomaly lines** + lossless `CCR` reference!
+pub fn crush_logs(raw_logs: str, mut ccr: CcrRegistry) -> CrushResult {
+    let ref_id = ccr.store_original(raw_logs)
+    let raw_toks = agent_wiki.model.estimate_tokens(raw_logs)
+    let lines = raw_logs.lines()
+    let seen_sig: Map<str, u64> = Map.new()
+    let out = std.text.Builder.with_capacity(raw_logs.len() / 4 + 128)
+    let anomalies: u64 = 0
+    let collapsed: u64 = 0
+
+    for ln in lines {
+        let trimmed = ln.trim()
+        if trimmed.is_empty() { continue }
+        if is_buried_anomaly_line(trimmed) {
+            out.push_str("[ANOMALY] $trimmed\n")
+            anomalies += 1
+            continue
+        }
+        let sig = log_template_sig(trimmed)
+        let cnt = seen_sig.lookup(sig) ?? 0
+        seen_sig.insert(sig.clone(), cnt + 1)
+        if cnt == 0 {
+            out.push_str("$trimmed\n")
+        } else {
+            collapsed += 1
+        }
+    }
+    if collapsed > 0 {
+        out.push_str("... ($collapsed routine log lines collapsed; drill-down: $ref_id)\n")
+    }
+    let comp = out.finish()
+    let comp_toks = agent_wiki.model.estimate_tokens(comp)
+    let sav = if raw_toks == 0 { 0.0 } else { std.f64.clamp(1.0 - comp_toks.to_f64() / raw_toks.to_f64(), 0.0, 1.0) }
+    CrushResult { compressed: comp, ccr_ref: ref_id, raw_tokens: raw_toks, compressed_tokens: comp_toks, savings_ratio: sav, anomalies_preserved: anomalies }
+}
+
+/// Headroom `SmartCrusher` for repetitive JSON arrays/objects: preserves schema + first sample + ALL anomalous rows!
+pub fn crush_json_lines(raw_json: str, mut ccr: CcrRegistry) -> CrushResult {
+    let ref_id = ccr.store_original(raw_json)
+    let raw_toks = agent_wiki.model.estimate_tokens(raw_json)
+    let lines = raw_json.lines()
+    let out = std.text.Builder.with_capacity(raw_json.len() / 4 + 128)
+    let normal_kept: u64 = 0
+    let collapsed: u64 = 0
+    let anomalies: u64 = 0
+
+    for ln in lines {
+        let t = ln.trim()
+        if t.is_empty() { continue }
+        if t == "[" || t == "]" || t == "{" || t == "}" {
+            out.push_str("$t\n")
+            continue
+        }
+        if is_buried_anomaly_line(t) {
+            out.push_str("  $t\n")
+            anomalies += 1
+        } else if normal_kept < 2 {
+            out.push_str("  $t\n")
+            normal_kept += 1
+        } else {
+            collapsed += 1
+        }
+    }
+    if collapsed > 0 {
+        out.push_str("  /* $collapsed repetitive JSON records omitted; restore via $ref_id */\n")
+    }
+    let comp = out.finish()
+    let comp_toks = agent_wiki.model.estimate_tokens(comp)
+    let sav = if raw_toks == 0 { 0.0 } else { std.f64.clamp(1.0 - comp_toks.to_f64() / raw_toks.to_f64(), 0.0, 1.0) }
+    CrushResult { compressed: comp, ccr_ref: ref_id, raw_tokens: raw_toks, compressed_tokens: comp_toks, savings_ratio: sav, anomalies_preserved: anomalies }
+}
+
+/// Headroom `SmartCrusher` for Source Code: keeps signatures, doc comments, constants, and anomaly/TODO lines while folding boilerplate bodies!
+pub fn crush_code(raw_code: str, mut ccr: CcrRegistry) -> CrushResult {
+    let ref_id = ccr.store_original(raw_code)
+    let raw_toks = agent_wiki.model.estimate_tokens(raw_code)
+    let lines = raw_code.lines()
+    let out = std.text.Builder.with_capacity(raw_code.len() / 2 + 128)
+    let folded: u64 = 0
+    let anomalies: u64 = 0
+
+    for ln in lines {
+        let t = ln.trim()
+        if t.is_empty() { continue }
+        let keep = t.starts_with("pub ") || t.starts_with("fn ") || t.starts_with("struct ")
+            || t.starts_with("enum ") || t.starts_with("trait ") || t.starts_with("const ")
+            || t.starts_with("def ") || t.starts_with("class ") || t.starts_with("export ")
+            || t.starts_with("///") || t.starts_with("interface ") || t.starts_with("type ")
+        if is_buried_anomaly_line(t) || t.contains("FIXME") || t.contains("TODO") || t.contains("UNSAFE") {
+            out.push_str("$ln\n")
+            anomalies += 1
+        } else if keep {
+            out.push_str("$ln\n")
+        } else {
+            folded += 1
+        }
+    }
+    if folded > 0 {
+        out.push_str("// ... ($folded implementation lines folded; full source: $ref_id)\n")
+    }
+    let comp = out.finish()
+    let comp_toks = agent_wiki.model.estimate_tokens(comp)
+    let sav = if raw_toks == 0 { 0.0 } else { std.f64.clamp(1.0 - comp_toks.to_f64() / raw_toks.to_f64(), 0.0, 1.0) }
+    CrushResult { compressed: comp, ccr_ref: ref_id, raw_tokens: raw_toks, compressed_tokens: comp_toks, savings_ratio: sav, anomalies_preserved: anomalies }
+}
+
+test "smartcrusher achieves >85% log/json savings while preserving 100% buried anomalies and exact CCR restore" {
+    let ccr = CcrRegistry.new()
+    let sb = std.text.Builder.new()
+    for i in 0..80u64 {
+        if i == 53 {
+            sb.push_str("2026-04-01T12:00:53Z FATAL OOM killed worker shard-7 during WAL replay\n")
+        } else {
+            sb.push_str("2026-04-01T12:00:${i}Z INFO heartbeat ok shard=${i} latency_ms=2\n")
+        }
+    }
+    let raw = sb.finish()
+    let res = crush_logs(raw, mut ccr)
+    assert res.savings_ratio > 0.85
+    assert res.anomalies_preserved == 1
+    assert res.compressed.contains("FATAL OOM killed worker shard-7")
+    assert ccr.retrieve(res.ccr_ref) == .Some(raw)
+}

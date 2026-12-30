@@ -1,0 +1,130 @@
+namespace agent_wiki.graph
+
+/// Record of an isolated Knowledge Branch storing a point-in-time base revision + delta node drafts!
+pub struct KnowledgeBranch {
+    pub name: str
+    pub base_revision: u64
+    pub created_at: agent_wiki.model.Timestamp
+    pub staged_drafts: Vec<agent_wiki.model.NodeDraft>
+}
+
+pub struct BranchMergeReport {
+    pub branch_name: str
+    pub nodes_merged: u64
+    pub claims_superseded: u64
+    pub conflicts_flagged: u64
+    pub merged_ids: Vec<agent_wiki.model.NodeId>
+}
+
+/// Git-Style Copy-on-Write Knowledge Branching + 3-Way AGM Semantic Merge + Cherry-Pick (Track 36)!
+pub struct BranchManager {
+    pub active_branch: str
+    pub branches: Map<str, KnowledgeBranch>
+}
+
+pub fn BranchManager.new() -> BranchManager {
+    BranchManager { active_branch: "main", branches: Map.new() }
+}
+
+pub fn BranchManager.create_branch(mut bm: BranchManager, name: str, store: HypergraphStore, now: agent_wiki.model.Timestamp) -> bool {
+    let clean = name.trim()
+    if clean.is_empty() || clean == "main" || bm.branches.contains(clean) { return false }
+    bm.branches.insert(clean.clone(), KnowledgeBranch {
+        name: clean.clone(),
+        base_revision: store.revision,
+        created_at: now,
+        staged_drafts: [],
+    })
+    true
+}
+
+pub fn BranchManager.stage_on_branch(mut bm: BranchManager, branch_name: str, move draft: agent_wiki.model.NodeDraft) -> bool {
+    if !bm.branches.contains(branch_name) { return false }
+    if bm.branches.remove(branch_name) is .Some(b) {
+        let drafts = b.staged_drafts
+        drafts.push(move draft)
+        bm.branches.insert(b.name.clone(), KnowledgeBranch {
+            name: b.name, base_revision: b.base_revision, created_at: b.created_at, staged_drafts: drafts,
+        })
+        return true
+    }
+    false
+}
+
+/// Cherry-picks a single staged draft by index from `branch_name` into `store` via full AGM belief revision!
+pub fn BranchManager.cherry_pick(
+    bm: BranchManager,
+    branch_name: str,
+    draft_idx: u64,
+    mut store: HypergraphStore,
+) -> Option<RetainOutcome> fails { agent_wiki.WikiError } {
+    let .Some(b) = bm.branches.get_view(branch_name) else { return .None }
+    if draft_idx >= b.staged_drafts.len() { return .None }
+    let d = b.staged_drafts[draft_idx]
+    let cloned = clone_draft(d)
+    let out = retain_node(mut store, move cloned)?
+    .Some(out)
+}
+
+/// Performs a full **3-Way Semantic AGM Merge** of `branch_name` into `store`, superseding
+/// stale claims when the branch carries stronger authority and surfacing explicit conflicts otherwise!
+pub fn BranchManager.merge_into_main(
+    mut bm: BranchManager,
+    branch_name: str,
+    mut store: HypergraphStore,
+) -> BranchMergeReport fails { agent_wiki.WikiError } {
+    let .Some(b) = bm.branches.remove(branch_name) else {
+        fail agent_wiki.WikiError.InvalidInput("branch not found: $branch_name")
+    }
+    let merged_ids: Vec<agent_wiki.model.NodeId> = []
+    let sup_count: u64 = 0
+    let conf_count: u64 = 0
+    for i in 0..b.staged_drafts.len() {
+        let cloned = clone_draft(b.staged_drafts[i])
+        let out = retain_node(mut store, move cloned)?
+        merged_ids.push(out.node_id)
+        sup_count += out.superseded_nodes.len()
+        if out.conflict.is_some() { conf_count += 1 }
+    }
+    BranchMergeReport {
+        branch_name: b.name,
+        nodes_merged: merged_ids.len(),
+        claims_superseded: sup_count,
+        conflicts_flagged: conf_count,
+        merged_ids,
+    }
+}
+
+priv fn clone_draft(d: agent_wiki.model.NodeDraft) -> agent_wiki.model.NodeDraft {
+    let out = agent_wiki.model.NodeDraft.new(d.kind, d.title.clone(), d.body.clone(), d.valid_from)
+        .with_digest(d.digest.clone())
+        .with_tags(d.tags.clone())
+        .with_triggers(d.triggers.clone())
+        .with_trust(d.source_trust, d.confidence)
+        .with_status(d.status)
+    if d.claim_key is .Some(ck) {
+        out = out.with_claim(agent_wiki.model.ClaimKey.new(ck.subject.clone(), ck.predicate.clone(), ck.scope.clone(), ck.value.clone()))
+    }
+    if d.project_scope is .Some(ps) { out = out.with_project_scope(ps.clone()) }
+    out
+}
+
+test "git-style CoW knowledge branch isolates staging and performs 3-way AGM merge" {
+    let store = HypergraphStore.new()
+    let t0 = agent_wiki.model.Timestamp.new(100)
+    let t1 = agent_wiki.model.Timestamp.new(200)
+    let _ = try retain_node(mut store, agent_wiki.model.NodeDraft.new(.Fact, "DB v1", "Uses mysql", t0)
+        .with_trust(.HumanSpec, 0.90)
+        .with_claim(agent_wiki.model.ClaimKey.new("backend", "database", "prod", "mysql")))
+
+    let bm = BranchManager.new()
+    assert bm.create_branch("exp-postgres", store, t1)
+    assert bm.stage_on_branch("exp-postgres", agent_wiki.model.NodeDraft.new(.Fact, "DB v2", "Uses postgres16", t1)
+        .with_trust(.VerifiedTest, 0.98)
+        .with_claim(agent_wiki.model.ClaimKey.new("backend", "database", "prod", "postgres16")))
+
+    // Main store is completely untouched prior to merge!
+    assert store.node_count() == 1
+    let rep = bm.merge_into_main("exp-postgres", mut store)?
+    assert rep.nodes_merged == 1 && rep.claims_superseded == 1 && store.node_count() == 2
+}

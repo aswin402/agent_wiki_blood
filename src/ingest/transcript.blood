@@ -1,0 +1,708 @@
+namespace agent_wiki.ingest
+
+pub struct TranscriptTurn {
+    pub timestamp: agent_wiki.model.Timestamp
+    pub speaker: str
+    pub text: str
+    pub tags: Vec<str>
+}
+
+pub struct TranscriptIngestReport {
+    pub turns_processed: u64
+    pub claims_extracted: u64
+    pub beliefs_updated: u64
+    pub claims_quarantined: u64
+    pub hyperedges_wired: u64
+    pub node_ids: Vec<agent_wiki.model.NodeId>
+}
+
+/// Ingests raw line-delimited transcript text (`[t=100] [user] We use npm for package_manager`).
+pub fn ingest_transcript_text(
+    mut store: agent_wiki.graph.HypergraphStore,
+    raw: str,
+    default_ts: agent_wiki.model.Timestamp,
+) -> TranscriptIngestReport fails { agent_wiki.WikiError } {
+    let turns: Vec<TranscriptTurn> = []
+    let current_ts = default_ts.raw
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let (ts, speaker, text) = parse_transcript_line(trimmed, current_ts)
+        if ts > current_ts { current_ts = ts }
+        turns.push(TranscriptTurn {
+            timestamp: agent_wiki.model.Timestamp.new(ts),
+            speaker,
+            text,
+            tags: [],
+        })
+    }
+    ingest_transcript_turns(mut store, turns)?
+}
+
+/// Extracts bi-temporal claims, entities, causal links, remedies, pitfalls, sequential `NextPassage`,
+/// and rare-topic n-ary `MentionsEntity` hyperedges from structured turns.
+pub fn ingest_transcript_turns(
+    mut store: agent_wiki.graph.HypergraphStore,
+    turns: Vec<TranscriptTurn>,
+) -> TranscriptIngestReport fails { agent_wiki.WikiError } {
+    let turns_processed: u64 = 0
+    let claims_extracted: u64 = 0
+    let beliefs_updated: u64 = 0
+    let claims_quarantined: u64 = 0
+    let hyperedges_wired: u64 = 0
+    let node_ids: Vec<agent_wiki.model.NodeId> = []
+
+    let entity_cache: Map<str, agent_wiki.model.NodeId> = Map.new()
+    for n in store.nodes {
+        entity_cache.insert(std.text.ascii_lower_str(n.title), n.id)
+    }
+
+    let speaker_tokens: Set<str> = Set.new()
+    for turn in turns {
+        let sp = std.text.ascii_lower_str(turn.speaker.trim())
+        if !sp.is_empty() {
+            for tok in agent_wiki.retrieval.tokenize(sp) {
+                let _ = speaker_tokens.insert(tok.clone())
+            }
+        }
+    }
+
+    let privacy = agent_wiki.evolve.PrivacyConfig.default_new()
+    let has_prev = false
+    let prev_ts = agent_wiki.model.Timestamp.new(0)
+    let prev_id = agent_wiki.model.NodeId.new(0)
+    let topic_turns: Vec<(agent_wiki.model.NodeId, str)> = []
+
+    for turn in turns {
+        turns_processed += 1
+        let clean_text = agent_wiki.evolve.sanitize_for_memory(turn.text, privacy).cleaned
+        let trust = infer_trust(turn.speaker, clean_text)
+        let sentences = split_sentences(clean_text)
+        let extracted_ids: Vec<agent_wiki.model.NodeId> = []
+
+        for sent in sentences {
+            // Pattern 1: Structured claim
+            if extract_claim_from_sentence(sent) is .Some((claim, sub_label)) {
+                let tags = turn.tags.clone()
+                if !tags.contains(claim.subject) { tags.push(claim.subject.clone()) }
+                if !tags.contains(claim.predicate) { tags.push(claim.predicate.clone()) }
+                let draft = agent_wiki.model.NodeDraft.new(
+                    .Fact,
+                    "$sub_label ${claim.predicate}",
+                    sent.clone(),
+                    turn.timestamp,
+                )
+                    .with_digest("${claim.subject} ${claim.predicate} = ${claim.value} ($sent)")
+                    .with_tags(move tags)
+                    .with_trust(trust, 0.90)
+                    .with_claim(claim.clone())
+                let outcome = agent_wiki.graph.retain_node(mut store, move draft)?
+                claims_extracted += 1
+                node_ids.push(outcome.node_id)
+                extracted_ids.push(outcome.node_id)
+                if outcome.action is .UpdatedTemporal | .RevisedOverride {
+                    beliefs_updated += 1
+                } else if outcome.action == .QuarantinedDisputed {
+                    claims_quarantined += 1
+                }
+                let ent_id = get_or_create_entity(mut store, mut entity_cache, claim.subject, turn.timestamp)
+                let _ = try store.add_hyperedge(
+                    .FactRelation,
+                    "has_${claim.predicate}",
+                    [
+                        agent_wiki.model.Participant.new(ent_id, .Subject),
+                        agent_wiki.model.Participant.new(outcome.node_id, .Object),
+                    ],
+                    1.15,
+                    agent_wiki.model.Opinion.from_source(trust, 0.88),
+                    agent_wiki.model.BiTemporal.at(turn.timestamp),
+                )
+                hyperedges_wired += 1
+                continue
+            }
+
+            // Pattern 2: Causal / Symptom-to-Component relation
+            if extract_causal_relation(sent) is .Some((cause, effect)) {
+                let n_cause = get_or_create_entity(mut store, mut entity_cache, cause, turn.timestamp)
+                let n_effect = get_or_create_entity(mut store, mut entity_cache, effect, turn.timestamp)
+                let fact_id = store.insert_raw_node(
+                    agent_wiki.model.NodeDraft.new(.Fact, "$cause -> $effect", sent.clone(), turn.timestamp)
+                        .with_tags(turn.tags.clone())
+                        .with_trust(trust, 0.88),
+                )
+                let _ = try store.add_hyperedge(
+                    .FactRelation,
+                    "caused_by",
+                    [
+                        agent_wiki.model.Participant.new(n_effect, .Subject),
+                        agent_wiki.model.Participant.new(n_cause, .Object),
+                    ],
+                    1.35,
+                    agent_wiki.model.Opinion.from_source(trust, 0.88),
+                    agent_wiki.model.BiTemporal.at(turn.timestamp),
+                )
+                let _ = try store.add_hyperedge(
+                    .Evidence,
+                    "causal_evidence",
+                    [
+                        agent_wiki.model.Participant.new(fact_id, .Source),
+                        agent_wiki.model.Participant.new(n_effect, .Subject),
+                    ],
+                    0.85,
+                    agent_wiki.model.Opinion.from_source(trust, 0.88),
+                    agent_wiki.model.BiTemporal.at(turn.timestamp),
+                )
+                node_ids.push(fact_id)
+                extracted_ids.push(fact_id)
+                hyperedges_wired += 2
+                continue
+            }
+
+            // Pattern 3: Remedy / Skill link
+            if extract_remedy_relation(sent) is .Some((target, remedy)) {
+                let n_target = get_or_create_entity(mut store, mut entity_cache, target, turn.timestamp)
+                let sk_id = store.insert_raw_node(
+                    agent_wiki.model.NodeDraft.new(.Skill, "Remedy: $remedy", sent.clone(), turn.timestamp)
+                        .with_digest("Run $remedy to fix $target")
+                        .with_tags(turn.tags.clone())
+                        .with_triggers([target.clone(), remedy.clone()])
+                        .with_trust(trust, 0.90),
+                )
+                entity_cache.insert(std.text.ascii_lower_str(remedy), sk_id)
+                let _ = try store.add_hyperedge(
+                    .SkillAppliesTo,
+                    "resolves",
+                    [
+                        agent_wiki.model.Participant.new(n_target, .Context),
+                        agent_wiki.model.Participant.new(sk_id, .Procedure),
+                    ],
+                    1.35,
+                    agent_wiki.model.Opinion.from_source(trust, 0.90),
+                    agent_wiki.model.BiTemporal.at(turn.timestamp),
+                )
+                node_ids.push(sk_id)
+                extracted_ids.push(sk_id)
+                hyperedges_wired += 1
+                continue
+            }
+
+            // Pattern 4: Pitfall
+            if extract_pitfall_relation(sent) is .Some((bad_tool, ctx)) {
+                let n_tool = get_or_create_entity(mut store, mut entity_cache, bad_tool, turn.timestamp)
+                let n_ctx = get_or_create_entity(mut store, mut entity_cache, ctx, turn.timestamp)
+                let pf_id = store.insert_raw_node(
+                    agent_wiki.model.NodeDraft.new(.Fact, "Pitfall: avoid $bad_tool on $ctx", sent.clone(), turn.timestamp)
+                        .with_tags(turn.tags.clone())
+                        .with_trust(trust, 0.90),
+                )
+                let _ = try store.add_hyperedge(
+                    .SkillFailsUnder,
+                    "pitfall",
+                    [
+                        agent_wiki.model.Participant.new(n_tool, .Procedure),
+                        agent_wiki.model.Participant.new(n_ctx, .Context),
+                        agent_wiki.model.Participant.new(pf_id, .Output),
+                    ],
+                    1.2,
+                    agent_wiki.model.Opinion.from_source(trust, 0.90),
+                    agent_wiki.model.BiTemporal.at(turn.timestamp),
+                )
+                node_ids.push(pf_id)
+                extracted_ids.push(pf_id)
+                hyperedges_wired += 1
+            }
+        }
+
+        let trimmed_text = clean_text.trim()
+        let single_captured = !extracted_ids.is_empty() && sentences.len() <= 1
+        let cur_opt: Option<agent_wiki.model.NodeId> = if !trimmed_text.is_empty() && !single_captured {
+            let sp = turn.speaker.trim()
+            let title = if sp.is_empty() { "Turn (t=${turn.timestamp.raw})" } else { "$sp (t=${turn.timestamp.raw})" }
+            let sp_low = std.text.ascii_lower_str(sp)
+            let body = if sp.is_empty() || std.text.ascii_lower_str(trimmed_text).starts_with("$sp_low:") {
+                trimmed_text.clone()
+            } else {
+                "$sp: $trimmed_text"
+            }
+            if format_temporal_anchor_suffix(trimmed_text) is .Some(suf) {
+                body.push(suf)
+            }
+            let dig = if body.len() > 320 {
+                let c = body.floor_char_boundary(320)
+                let pv: view str = body[0..c]
+                "${std.text.Builder.from_str(pv).finish()}..."
+            } else {
+                body.clone()
+            }
+            let tags = turn.tags.clone()
+            if !sp_low.is_empty() && !tags.contains(sp_low) { tags.push(move sp_low) }
+            let id = store.insert_raw_node(
+                agent_wiki.model.NodeDraft.new(.Fact, title, body, turn.timestamp)
+                    .with_digest(dig)
+                    .with_tags(move tags)
+                    .with_trust(trust, 0.85),
+            )
+            node_ids.push(id)
+            for ext_id in extracted_ids {
+                let _ = try store.add_hyperedge(
+                    .Evidence,
+                    "turn_context",
+                    [
+                        agent_wiki.model.Participant.new(id, .Source),
+                        agent_wiki.model.Participant.new(ext_id, .Object),
+                    ],
+                    0.85,
+                    agent_wiki.model.Opinion.from_source(trust, 0.85),
+                    agent_wiki.model.BiTemporal.at(turn.timestamp),
+                )
+                hyperedges_wired += 1
+            }
+            .Some(id)
+        } else if !extracted_ids.is_empty() {
+            .Some(extracted_ids[0])
+        } else {
+            .None
+        }
+
+        if cur_opt is .Some(cur_id) {
+            if has_prev && prev_id != cur_id && turn.timestamp.raw >= prev_ts.raw && (turn.timestamp.raw - prev_ts.raw) <= 5 {
+                let _ = try store.add_hyperedge(
+                    .NextPassage,
+                    "next_turn",
+                    [
+                        agent_wiki.model.Participant.new(prev_id, .Subject),
+                        agent_wiki.model.Participant.new(cur_id, .Object),
+                    ],
+                    0.30,
+                    agent_wiki.model.Opinion.from_source(trust, 0.85),
+                    agent_wiki.model.BiTemporal.at(turn.timestamp),
+                )
+                hyperedges_wired += 1
+            }
+            has_prev = true
+            prev_ts = turn.timestamp
+            prev_id = cur_id
+            if !single_captured {
+                topic_turns.push((cur_id, trimmed_text.clone()))
+            }
+        }
+    }
+
+    // Rare-topic n-ary `MentionsEntity` hyperedges across conversational turns.
+    if topic_turns.len() >= 4 {
+        let raw_df: Map<str, u64> = Map.new()
+        let per_turn: Vec<(agent_wiki.model.NodeId, Vec<str>)> = []
+        for tt in topic_turns {
+            let seen: Set<str> = Set.new()
+            let tlist: Vec<str> = []
+            for tok in agent_wiki.retrieval.tokenize(tt.1) {
+                if tok.len() >= 4 && !speaker_tokens.contains(tok) && seen.insert(tok.clone()) {
+                    let cur = raw_df.lookup(tok) ?? 0
+                    raw_df.insert(tok.clone(), cur + 1)
+                    tlist.push(tok.clone())
+                }
+            }
+            per_turn.push((tt.0, move tlist))
+        }
+        let calc_max = topic_turns.len() / 20
+        let max_df = if calc_max < 4 { 4 } else if calc_max > 7 { 7 } else { calc_max }
+        let postings: Map<str, Vec<agent_wiki.model.NodeId>> = Map.new()
+        for pt in per_turn {
+            let kept: Vec<str> = []
+            for t in pt.1 {
+                let df = raw_df.lookup(t) ?? 0
+                if df >= 2 && df <= max_df { kept.push(t.clone()) }
+            }
+            kept.sort_by { a, b =>
+                let da = raw_df.lookup(a) ?? 999
+                let db = raw_df.lookup(b) ?? 999
+                if da < db { .Less } else if da > db { .Greater }
+                else if b.len() > a.len() { .Greater } else if b.len() < a.len() { .Less }
+                else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+            }
+            if kept.len() > 8 { kept.truncate(8) }
+            for term in kept { postings.push_entry(term.clone(), pt.0) }
+        }
+        let latest_ts = if turns.is_empty() { agent_wiki.model.Timestamp.new(1) } else { turns[turns.len() - 1].timestamp }
+        let pkeys = postings.keys_view()
+        for k in 0..pkeys.len() {
+            let term = pkeys[k]
+            let .Some(nodes_v) = postings.get_view(term) else { continue }
+            let uniq: Vec<agent_wiki.model.NodeId> = []
+            for ni in 0..nodes_v.len() {
+                if !uniq.contains(nodes_v[ni]) { uniq.push(nodes_v[ni]) }
+            }
+            if uniq.len() >= 2 && uniq.len() <= max_df {
+                let parts: Vec<agent_wiki.model.Participant> = []
+                for nid in uniq { parts.push(agent_wiki.model.Participant.new(nid, .Context)) }
+                let _ = try store.add_hyperedge(
+                    .MentionsEntity,
+                    "topic:$term",
+                    move parts,
+                    0.85,
+                    agent_wiki.model.Opinion.from_source(.AgentObserved, 0.84),
+                    agent_wiki.model.BiTemporal.at(latest_ts),
+                )
+                hyperedges_wired += 1
+            }
+        }
+    }
+
+    TranscriptIngestReport { turns_processed, claims_extracted, beliefs_updated, claims_quarantined, hyperedges_wired, node_ids }
+}
+
+priv fn parse_transcript_line(line: str, fallback_ts: u64) -> (u64, str, str) {
+    let rest = line.trim()
+    let ts = fallback_ts
+    let speaker = "user"
+    let has_speaker = false
+
+    while rest.starts_with("[") {
+        let .Ok(close) = try rest.find("]") else { break }
+        let inner_v: view str = rest[1..close]
+        let tok = std.text.Builder.from_str(inner_v).finish().trim()
+        let after_v: view str = rest[(close + 1)..rest.len()]
+        if tok.starts_with("t=") {
+            let num_v: view str = tok[2..tok.len()]
+            let parsed_opt: Option<u64> = try std.num.parse_u64(num_v)
+            if parsed_opt is .Some(parsed) {
+                ts = parsed
+                rest = std.text.Builder.from_str(after_v).finish().trim()
+                continue
+            }
+        }
+        if !has_speaker && !tok.is_empty() {
+            speaker = move tok
+            has_speaker = true
+            rest = std.text.Builder.from_str(after_v).finish().trim()
+            continue
+        }
+        break
+    }
+    (ts, speaker, rest)
+}
+
+/// Whole-word speaker & text trust inference (immune to `"protester"` / `"latest_bot"` substring spoofing!).
+priv fn infer_trust(speaker: str, text: str) -> agent_wiki.model.SourceTrust {
+    let tx_words = agent_wiki.retrieval.tokenize_raw_words(text)
+    let has_verified_bigram = false
+    let has_unverified_bigram = false
+    for i in 0..tx_words.len() {
+        if i + 1 < tx_words.len() {
+            if tx_words[i] == "verified" && tx_words[i + 1] == "test" { has_verified_bigram = true }
+            if tx_words[i] == "unverified" && tx_words[i + 1] == "guess" { has_unverified_bigram = true }
+        }
+    }
+    if agent_wiki.retrieval.has_whole_word(speaker, "verified")
+        || agent_wiki.retrieval.has_whole_word(speaker, "test")
+        || agent_wiki.retrieval.has_whole_word(speaker, "ci")
+        || has_verified_bigram
+    {
+        return .VerifiedTest
+    }
+    if agent_wiki.retrieval.has_whole_word(speaker, "rumor")
+        || agent_wiki.retrieval.has_whole_word(speaker, "unverified")
+        || (!tx_words.is_empty() && tx_words[0] == "maybe")
+        || has_unverified_bigram
+    {
+        return .Unverified
+    }
+    if agent_wiki.retrieval.has_whole_word(speaker, "inferred") {
+        return .AgentInferred
+    }
+    if agent_wiki.retrieval.has_whole_word(speaker, "user")
+        || agent_wiki.retrieval.has_whole_word(speaker, "spec")
+        || agent_wiki.retrieval.has_whole_word(speaker, "human")
+    {
+        return .HumanSpec
+    }
+    .AgentObserved
+}
+
+priv fn split_sentences(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let n = text.len()
+    for i in 0..n {
+        let b = text.byte(i)
+        if b == '.' || b == ';' || b == '\n' {
+            let sv: view str = text[start..i]
+            let clean = std.text.Builder.from_str(sv).finish().trim()
+            if !clean.is_empty() { out.push(move clean) }
+            start = i + 1
+        }
+    }
+    if start < n {
+        let sv: view str = text[start..n]
+        let clean = std.text.Builder.from_str(sv).finish().trim()
+        if !clean.is_empty() { out.push(move clean) }
+    }
+    out
+}
+
+priv fn word_count(s: str) -> u64 {
+    let cnt: u64 = 0
+    let in_w = false
+    for i in 0..s.len() {
+        let sp = std.text.is_ascii_space(s.byte(i))
+        if !sp && !in_w { cnt += 1; in_w = true }
+        else if sp { in_w = false }
+    }
+    cnt
+}
+
+priv fn clean_clause(s: str) -> str {
+    let t = s.trim()
+    while !t.is_empty() {
+        let last = t.byte(t.len() - 1)
+        if last == '.' || last == ',' || last == '!' || last == '?' || last == '"' || last == '\'' {
+            let v: view str = t[0..(t.len() - 1)]
+            t = std.text.Builder.from_str(v).finish().trim()
+        } else {
+            break
+        }
+    }
+    t
+}
+
+priv fn is_non_claim_subject(word: str) -> bool {
+    let w = std.text.ascii_lower_str(word.trim())
+    let first = if (try w.find("_")) is .Ok(p) {
+        let v: view str = w[0..p]
+        std.text.Builder.from_str(v).finish()
+    } else if (try w.find(" ")) is .Ok(p) {
+        let v: view str = w[0..p]
+        std.text.Builder.from_str(v).finish()
+    } else {
+        w
+    }
+    if first.len() < 2 { return true }
+    first == "he" || first == "she" || first == "it" || first == "we" || first == "they"
+        || first == "you" || first == "this" || first == "that" || first == "there"
+        || first == "here" || first == "what" || first == "who" || first == "yes" || first == "no"
+        || first == "maybe" || first == "just" || first == "really" || first == "very"
+        || first == "today" || first == "yesterday" || first == "tomorrow"
+}
+
+priv fn split_subject_predicate(raw: str) -> (str, str) {
+    let t = raw.trim()
+    let low = std.text.ascii_lower_str(t)
+    let prefixes: [str; 5] = ["actually ", "the ", "our ", "my ", "project "]
+    for p in prefixes {
+        if low.starts_with(p) && p != "project " {
+            let v: view str = t[p.len()..t.len()]
+            t = std.text.Builder.from_str(v).finish().trim()
+            low = std.text.ascii_lower_str(t)
+        }
+    }
+    let parts = t.split(" ")
+    let words: Vec<str> = []
+    for p in parts {
+        let c = p.trim()
+        if !c.is_empty() { words.push(move c) }
+    }
+    if words.len() >= 2 {
+        let pred = words[words.len() - 1].clone()
+        let sub_parts: Vec<str> = []
+        for i in 0..(words.len() - 1) { sub_parts.push(words[i].clone()) }
+        (std.text.join(sub_parts, "_"), pred)
+    } else if words.len() == 1 {
+        ("project", words[0].clone())
+    } else {
+        ("", "")
+    }
+}
+
+priv fn rfind_str(hay: str, needle: str) -> Option<u64> {
+    let last: Option<u64> = .None
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let .Ok(found) = try hay.find_from(needle, pos) else { break }
+        last = .Some(found)
+        pos = found + 1
+    }
+    last
+}
+
+priv fn extract_claim_from_sentence(sentence: str) -> Option<(agent_wiki.model.ClaimKey, str)> {
+    if sentence.contains("?") { return .None }
+    let lower = std.text.ascii_lower_str(sentence)
+
+    // Form A: `switched <slot> from <old> to <new>`
+    let verbs_a: [str; 5] = ["switched ", "migrated ", "moved ", "changed ", "upgraded "]
+    for v in verbs_a {
+        if (try lower.find(v)) is .Ok(pos) {
+            let tail_v: view str = sentence[(pos + v.len())..sentence.len()]
+            let tail = std.text.Builder.from_str(tail_v).finish()
+            let tail_l = std.text.ascii_lower_str(tail)
+            if rfind_str(tail_l, " to ") is .Some(to_pos) {
+                let left_v: view str = tail[0..to_pos]
+                let left = std.text.Builder.from_str(left_v).finish().trim()
+                let right_v: view str = tail[(to_pos + 4)..tail.len()]
+                let val = clean_clause(std.text.Builder.from_str(right_v).finish())
+                let left_l = std.text.ascii_lower_str(left)
+                let slot_raw = if (try left_l.find(" from ")) is .Ok(fp) {
+                    let sv: view str = left[0..fp]
+                    std.text.Builder.from_str(sv).finish().trim()
+                } else {
+                    left
+                }
+                let (sub, pred) = split_subject_predicate(slot_raw)
+                if !val.is_empty() && !pred.is_empty() && word_count(val) <= 6
+                    && !is_non_claim_subject(sub) && !is_non_claim_subject(pred)
+                {
+                    return .Some((agent_wiki.model.ClaimKey.new(sub, pred, "global", val), sub))
+                }
+            }
+        }
+    }
+
+    // Form B: `<subject> uses <value> for <predicate>`
+    if (try lower.find(" for ")) is .Ok(for_pos) {
+        let bf_v: view str = sentence[0..for_pos]
+        let bf = std.text.Builder.from_str(bf_v).finish()
+        let pr_v: view str = sentence[(for_pos + 5)..sentence.len()]
+        let pred_raw = clean_clause(std.text.Builder.from_str(pr_v).finish())
+        let bf_l = std.text.ascii_lower_str(bf)
+        let verbs_b: [str; 6] = [" uses ", " use ", " prefers ", " prefer ", " chose ", " adopted "]
+        for v in verbs_b {
+            if (try bf_l.find(v)) is .Ok(vpos) {
+                let sr_v: view str = bf[0..vpos]
+                let sub_raw = std.text.Builder.from_str(sr_v).finish().trim()
+                let vr_v: view str = bf[(vpos + v.len())..bf.len()]
+                let val = clean_clause(std.text.Builder.from_str(vr_v).finish())
+                if !val.is_empty() && !pred_raw.is_empty() && word_count(val) <= 4 && word_count(pred_raw) <= 4 {
+                    let sub_l = std.text.ascii_lower_str(sub_raw)
+                    let sub = if sub_l == "we" || sub_l == "our team" || sub_l == "i" || sub_l.is_empty() {
+                        "project"
+                    } else {
+                        sub_l
+                    }
+                    let pred = std.text.ascii_lower_str(pred_raw).replace(" ", "_")
+                    if !is_non_claim_subject(sub) && !is_non_claim_subject(pred) {
+                        return .Some((agent_wiki.model.ClaimKey.new(sub, pred, "global", val), sub))
+                    }
+                }
+            }
+        }
+    }
+
+    // Form C: `<subject> <predicate> is [now] <value>`
+    let seps: [str; 5] = [" is now ", " is set to ", " = ", " is ", ": "]
+    for sep in seps {
+        if (try lower.find(sep)) is .Ok(pos) {
+            if lower.contains("caused by") || lower.contains("fixed by") || lower.contains("resolved by") {
+                continue
+            }
+            let lv: view str = sentence[0..pos]
+            let left = std.text.Builder.from_str(lv).finish().trim()
+            let rv: view str = sentence[(pos + sep.len())..sentence.len()]
+            let right = clean_clause(std.text.Builder.from_str(rv).finish())
+            let strict = sep == " is " || sep == ": "
+            let max_rw: u64 = if strict { 4 } else { 6 }
+            if !left.is_empty() && !right.is_empty() && !left.contains("!")
+                && word_count(left) <= 5 && word_count(right) <= max_rw
+            {
+                let (sub, pred) = split_subject_predicate(left)
+                let ok_struct = !strict || left.contains("_") || left.contains("-") || word_count(left) >= 2
+                if ok_struct && !pred.is_empty() && !is_non_claim_subject(sub) && !is_non_claim_subject(pred) {
+                    return .Some((agent_wiki.model.ClaimKey.new(sub, pred, "global", right), sub))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_causal_relation(sentence: str) -> Option<(str, str)> {
+    if sentence.contains("?") { return .None }
+    let lower = std.text.ascii_lower_str(sentence)
+    if (try lower.find(" is caused by ")) is .Ok(pos) {
+        let ev: view str = sentence[0..pos]
+        let cv: view str = sentence[(pos + 14)..sentence.len()]
+        let effect = clean_clause(std.text.Builder.from_str(ev).finish())
+        let cause = clean_clause(std.text.Builder.from_str(cv).finish())
+        if !cause.is_empty() && !effect.is_empty() && word_count(cause) <= 6 && word_count(effect) <= 6 {
+            return .Some((cause, effect))
+        }
+    }
+    if (try lower.find(" causes ")) is .Ok(pos) {
+        let cv: view str = sentence[0..pos]
+        let ev: view str = sentence[(pos + 8)..sentence.len()]
+        let cause = clean_clause(std.text.Builder.from_str(cv).finish())
+        let effect = clean_clause(std.text.Builder.from_str(ev).finish())
+        if !cause.is_empty() && !effect.is_empty() && word_count(cause) <= 6 && word_count(effect) <= 6 {
+            return .Some((cause, effect))
+        }
+    }
+    .None
+}
+
+priv fn extract_remedy_relation(sentence: str) -> Option<(str, str)> {
+    if sentence.contains("?") { return .None }
+    let lower = std.text.ascii_lower_str(sentence)
+    let markers: [str; 4] = [" is fixed by running ", " is fixed by ", " is resolved by ", " fixed by running "]
+    for m in markers {
+        if (try lower.find(m)) is .Ok(pos) {
+            let tv: view str = sentence[0..pos]
+            let rv: view str = sentence[(pos + m.len())..sentence.len()]
+            let target = clean_clause(std.text.Builder.from_str(tv).finish())
+            let rem = clean_clause(std.text.Builder.from_str(rv).finish())
+            if !target.is_empty() && !rem.is_empty() && word_count(target) <= 6 && word_count(rem) <= 6 {
+                return .Some((target, rem))
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_pitfall_relation(sentence: str) -> Option<(str, str)> {
+    if sentence.contains("?") { return .None }
+    let lower = std.text.ascii_lower_str(sentence)
+    let prefs: [str; 3] = ["do not use ", "never run ", "avoid "]
+    let preps: [str; 3] = [" on ", " under ", " in "]
+    for pr in prefs {
+        if (try lower.find(pr)) is .Ok(st) {
+            let tv: view str = sentence[(st + pr.len())..sentence.len()]
+            let tail = std.text.Builder.from_str(tv).finish()
+            let tail_l = std.text.ascii_lower_str(tail)
+            for pp in preps {
+                if (try tail_l.find(pp)) is .Ok(ppos) {
+                    let t1: view str = tail[0..ppos]
+                    let r1: view str = tail[(ppos + pp.len())..tail.len()]
+                    let tool = clean_clause(std.text.Builder.from_str(t1).finish())
+                    let ctx = clean_clause(std.text.Builder.from_str(r1).finish())
+                    if !tool.is_empty() && !ctx.is_empty() && word_count(tool) <= 5 && word_count(ctx) <= 5 && !is_non_claim_subject(tool) {
+                        return .Some((tool, ctx))
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn get_or_create_entity(
+    mut store: agent_wiki.graph.HypergraphStore,
+    mut cache: Map<str, agent_wiki.model.NodeId>,
+    name: str,
+    ts: agent_wiki.model.Timestamp,
+) -> agent_wiki.model.NodeId {
+    let key = std.text.ascii_lower_str(name.trim())
+    if cache.lookup(key) is .Some(id) { return id }
+    let id = store.insert_raw_node(
+        agent_wiki.model.NodeDraft.new(.Entity, name.trim(), "Entity $name", ts).with_trust(.AgentObserved, 0.85),
+    )
+    cache.insert(move key, id)
+    id
+}
+
+test "transcript ingests evolving claims causal chains and blocks low-trust rumors" {
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let raw = "[t=100] [user] We use npm for package_manager.\n[t=200] [agent] ERR_PG_POOL_SAT is caused by PgBouncerLimit.\n[t=205] [agent] PgBouncerLimit is fixed by running tune_pool_transaction_mode.\n[t=300] [user] Switched project package_manager from npm to bun.\n[t=400] [rumor] Actually project package_manager is yarn_rumor.\n"
+    let rep = ingest_transcript_text(mut store, raw, agent_wiki.model.Timestamp.new(100))?
+    assert rep.claims_extracted == 3
+    assert rep.beliefs_updated == 1
+    assert rep.claims_quarantined == 1
+    assert rep.hyperedges_wired >= 5
+}

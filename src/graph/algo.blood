@@ -1,0 +1,459 @@
+namespace agent_wiki.graph
+
+/// Directed adjacency helper built once over active store nodes (`0..n-1` dense slots).
+priv fn build_directed_adj(store: HypergraphStore) -> (Vec<Vec<u64>>, Vec<Vec<u64>>) {
+    let n = store.nodes.len()
+    let out_adj: Vec<Vec<u64>> = Vec.filled(n, [])
+    let in_adj: Vec<Vec<u64>> = Vec.filled(n, [])
+    for e in store.edges {
+        if e.kind is .Contradicts | .Community | .CoAccessed { continue }
+        if e.participants.len() >= 2 {
+            let u = e.participants[0].node.slot()
+            for i in 1..e.participants.len() {
+                let v = e.participants[i].node.slot()
+                if u != v && u < n && v < n {
+                    if !out_adj[u].contains(v) { out_adj[u].push(v) }
+                    if !in_adj[v].contains(u) { in_adj[v].push(u) }
+                }
+            }
+        }
+    }
+    (out_adj, in_adj)
+}
+
+/// Cooper–Harvey–Kennedy Fast Iterative Immediate Dominator Tree from `entry`!
+/// Returns `Map<NodeId, NodeId>` mapping each reachable node to its immediate dominator.
+pub fn compute_dominators(store: HypergraphStore, entry: agent_wiki.model.NodeId) -> Map<u64, u64> {
+    let res: Map<u64, u64> = Map.new()
+    if !store.has_node(entry) { return res }
+    let n = store.nodes.len()
+    let (out_adj, in_adj) = build_directed_adj(store)
+    let root = entry.slot()
+
+    // Iterative DFS to compute reverse postorder (`rpo`).
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let postorder: Vec<u64> = []
+    let stack_node: Vec<u64> = [root]
+    let stack_idx: Vec<u64> = [0]
+    visited[root] = true
+
+    while !stack_node.is_empty() {
+        let top = stack_node.len() - 1
+        let u = stack_node[top]
+        let ci = stack_idx[top]
+        if ci < out_adj[u].len() {
+            stack_idx[top] = ci + 1
+            let v = out_adj[u][ci]
+            if !visited[v] {
+                visited[v] = true
+                stack_node.push(v)
+                stack_idx.push(0)
+            }
+        } else {
+            let _ = try stack_node.pop()
+            let _ = try stack_idx.pop()
+            postorder.push(u)
+        }
+    }
+
+    let rpo: Vec<u64> = Vec.with_capacity(postorder.len())
+    let rpo_num: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let k = postorder.len()
+    while k > 0 {
+        k -= 1
+        let u = postorder[k]
+        rpo_num[u] = rpo.len()
+        rpo.push(u)
+    }
+
+    let idom: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    idom[root] = root
+    let changed = true
+    while changed {
+        changed = false
+        for ri in 1..rpo.len() {
+            let b = rpo[ri]
+            let new_idom = std.u64.MAX
+            for p in in_adj[b] {
+                if idom[p] != std.u64.MAX {
+                    if new_idom == std.u64.MAX {
+                        new_idom = p
+                    } else {
+                        new_idom = chk_intersect(p, new_idom, idom.view_of(), rpo_num.view_of())
+                    }
+                }
+            }
+            if new_idom != std.u64.MAX && idom[b] != new_idom {
+                idom[b] = new_idom
+                changed = true
+            }
+        }
+    }
+
+    for u in rpo {
+        if idom[u] != std.u64.MAX {
+            res.insert(u + 1, idom[u] + 1)
+        }
+    }
+    res
+}
+
+priv fn chk_intersect(b1_in: u64, b2_in: u64, idom: [u64], rpo_num: [u64]) -> u64 {
+    let f1 = b1_in
+    let f2 = b2_in
+    while f1 != f2 {
+        while rpo_num[f1] > rpo_num[f2] { f1 = idom[f1] }
+        while rpo_num[f2] > rpo_num[f1] { f2 = idom[f2] }
+    }
+    f1
+}
+
+/// Iterative Tarjan Articulation Points & Bridges (Single Points of Failure — SPOF!) over undirected graph.
+pub struct SpofReport {
+    pub articulation_points: Vec<agent_wiki.model.NodeId>
+    pub bridges: Vec<(agent_wiki.model.NodeId, agent_wiki.model.NodeId)>
+}
+
+pub fn find_articulation_points_and_bridges(store: HypergraphStore) -> SpofReport {
+    let n = store.nodes.len()
+    let adj: Vec<Vec<u64>> = Vec.filled(n, [])
+    for e in store.edges {
+        if e.kind is .Contradicts | .Community | .CoAccessed { continue }
+        for i in 0..e.participants.len() {
+            let u = e.participants[i].node.slot()
+            for j in (i + 1)..e.participants.len() {
+                let v = e.participants[j].node.slot()
+                if u != v && u < n && v < n {
+                    if !adj[u].contains(v) { adj[u].push(v) }
+                    if !adj[v].contains(u) { adj[v].push(u) }
+                }
+            }
+        }
+    }
+
+    let disc: Vec<u64> = Vec.filled(n, 0)
+    let low: Vec<u64> = Vec.filled(n, 0)
+    let parent: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let is_ap: Vec<bool> = Vec.filled(n, false)
+    let root_children: Vec<u64> = Vec.filled(n, 0)
+    let bridges: Vec<(agent_wiki.model.NodeId, agent_wiki.model.NodeId)> = []
+    let timer: u64 = 0
+
+    for start in 0..n {
+        if disc[start] != 0 || adj[start].is_empty() { continue }
+        let st_u: Vec<u64> = [start]
+        let st_i: Vec<u64> = [0]
+        timer += 1
+        disc[start] = timer
+        low[start] = timer
+
+        while !st_u.is_empty() {
+            let top = st_u.len() - 1
+            let u = st_u[top]
+            let ci = st_i[top]
+            if ci < adj[u].len() {
+                st_i[top] = ci + 1
+                let v = adj[u][ci]
+                if disc[v] == 0 {
+                    parent[v] = u
+                    if u == start { root_children[start] += 1 }
+                    timer += 1
+                    disc[v] = timer
+                    low[v] = timer
+                    st_u.push(v)
+                    st_i.push(0)
+                } else if v != parent[u] {
+                    if disc[v] < low[u] { low[u] = disc[v] }
+                }
+            } else {
+                let _ = try st_u.pop()
+                let _ = try st_i.pop()
+                let p = parent[u]
+                if p != std.u64.MAX {
+                    if low[u] < low[p] { low[p] = low[u] }
+                    if p != start && low[u] >= disc[p] { is_ap[p] = true }
+                    if low[u] > disc[p] {
+                        let a = if p < u { p } else { u }
+                        let b = if p < u { u } else { p }
+                        bridges.push((agent_wiki.model.NodeId.new(a + 1), agent_wiki.model.NodeId.new(b + 1)))
+                    }
+                }
+            }
+        }
+        if root_children[start] > 1 { is_ap[start] = true }
+    }
+
+    let aps: Vec<agent_wiki.model.NodeId> = []
+    for i in 0..n { if is_ap[i] { aps.push(agent_wiki.model.NodeId.new(i + 1)) } }
+    SpofReport { articulation_points: aps, bridges }
+}
+
+/// Bidirectional Weighted Shortest Path (Dijkstra) between `src` and `dst`!
+pub fn bidirectional_shortest_path(
+    store: HypergraphStore,
+    src: agent_wiki.model.NodeId,
+    dst: agent_wiki.model.NodeId,
+) -> Option<(Vec<agent_wiki.model.NodeId>, f64)> {
+    if !store.has_node(src) || !store.has_node(dst) { return .None }
+    if src == dst { return .Some(([src], 0.0)) }
+    let n = store.nodes.len()
+    let adj: Vec<Vec<(u64, f64)>> = Vec.filled(n, [])
+    for e in store.edges {
+        if e.kind is .Contradicts | .Community | .CoAccessed { continue }
+        let cost = 1.0 / std.f64.max(e.base_weight, 0.05)
+        for i in 0..e.participants.len() {
+            let u = e.participants[i].node.slot()
+            for j in (i + 1)..e.participants.len() {
+                let v = e.participants[j].node.slot()
+                if u != v && u < n && v < n {
+                    adj[u].push((v, cost))
+                    adj[v].push((u, cost))
+                }
+            }
+        }
+    }
+
+    let inf = 1.0e18
+    let df: Vec<f64> = Vec.filled(n, inf)
+    let db: Vec<f64> = Vec.filled(n, inf)
+    let pf: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let pb: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let vis_f: Vec<bool> = Vec.filled(n, false)
+    let vis_b: Vec<bool> = Vec.filled(n, false)
+    df[src.slot()] = 0.0
+    db[dst.slot()] = 0.0
+
+    let best_mu = inf
+    let meet = std.u64.MAX
+
+    for _ in 0..n {
+        // Pick unvisited min in forward frontier.
+        let uf = std.u64.MAX
+        let mf = inf
+        for i in 0..n { if !vis_f[i] && df[i] < mf { mf = df[i]; uf = i } }
+        let ub = std.u64.MAX
+        let mb = inf
+        for i in 0..n { if !vis_b[i] && db[i] < mb { mb = db[i]; ub = i } }
+        if uf == std.u64.MAX && ub == std.u64.MAX { break }
+        if mf + mb >= best_mu { break }
+
+        if uf != std.u64.MAX && mf <= mb {
+            vis_f[uf] = true
+            for nb in adj[uf] {
+                let nd = mf + nb.1
+                if nd < df[nb.0] {
+                    df[nb.0] = nd
+                    pf[nb.0] = uf
+                    if nd + db[nb.0] < best_mu { best_mu = nd + db[nb.0]; meet = nb.0 }
+                }
+            }
+        } else if ub != std.u64.MAX {
+            vis_b[ub] = true
+            for nb in adj[ub] {
+                let nd = mb + nb.1
+                if nd < db[nb.0] {
+                    db[nb.0] = nd
+                    pb[nb.0] = ub
+                    if df[nb.0] + nd < best_mu { best_mu = df[nb.0] + nd; meet = nb.0 }
+                }
+            }
+        }
+    }
+
+    if meet == std.u64.MAX { return .None }
+    let left: Vec<u64> = []
+    let cur = meet
+    while cur != std.u64.MAX { left.push(cur); cur = pf[cur] }
+    let path: Vec<agent_wiki.model.NodeId> = []
+    let li = left.len()
+    while li > 0 { li -= 1; path.push(agent_wiki.model.NodeId.new(left[li] + 1)) }
+    cur = pb[meet]
+    while cur != std.u64.MAX { path.push(agent_wiki.model.NodeId.new(cur + 1)); cur = pb[cur] }
+    .Some((path, best_mu))
+}
+
+/// Identifies minimum feedback edges to break all directed cycles!
+pub fn find_cycle_breakers(store: HypergraphStore) -> Vec<agent_wiki.model.EdgeId> {
+    let breakers: Vec<agent_wiki.model.EdgeId> = []
+    let topo = analyze_topology(store)
+    let in_cycle: Set<u64> = Set.new()
+    for comp in topo.dependency_cycles {
+        for nid in comp { let _ = in_cycle.insert(nid.raw) }
+    }
+    if in_cycle.is_empty() { return breakers }
+    for e in store.edges {
+        if e.participants.len() >= 2 {
+            let u = e.participants[0].node.raw
+            let v = e.participants[1].node.raw
+            if in_cycle.contains(u) && in_cycle.contains(v) && u > v {
+                breakers.push(e.id)
+            }
+        }
+    }
+    breakers
+}
+
+/// VF2-Style Exact Typed Subgraph Motif Matcher (matches query pattern of `(src_idx, dst_idx, EdgeKind)`!).
+pub struct MotifPattern {
+    pub node_kinds: Vec<Option<agent_wiki.model.NodeKind>>
+    pub edges: Vec<(u64, u64, agent_wiki.model.EdgeKind)>
+}
+
+pub fn match_motif_vf2(store: HypergraphStore, pat: MotifPattern, max_matches: u64) -> Vec<Vec<agent_wiki.model.NodeId>> {
+    let k = pat.node_kinds.len()
+    if k == 0 || store.nodes.is_empty() || max_matches == 0 { return [] }
+    let matches: Vec<Vec<agent_wiki.model.NodeId>> = []
+    let mapping: Vec<u64> = Vec.filled(k, std.u64.MAX)
+    let used: Vec<bool> = Vec.filled(store.nodes.len(), false)
+    vf2_backtrack(store, pat, 0, mut mapping, mut used, mut matches, max_matches)
+    matches
+}
+
+priv fn vf2_backtrack(
+    store: HypergraphStore,
+    pat: MotifPattern,
+    depth: u64,
+    mut mapping: Vec<u64>,
+    mut used: Vec<bool>,
+    mut matches: Vec<Vec<agent_wiki.model.NodeId>>,
+    max_matches: u64,
+) {
+    if matches.len() >= max_matches { return }
+    if depth == pat.node_kinds.len() {
+        let m: Vec<agent_wiki.model.NodeId> = Vec.with_capacity(depth)
+        for i in 0..depth { m.push(agent_wiki.model.NodeId.new(mapping[i] + 1)) }
+        matches.push(move m)
+        return
+    }
+    let req_kind = pat.node_kinds[depth]
+    for sl in 0..store.nodes.len() {
+        if used[sl] { continue }
+        let n = store.nodes[sl]
+        if n.status != .Active { continue }
+        if req_kind is .Some(rk) { if n.kind != rk { continue } }
+        // Check all pattern edges involving `depth` and any already-mapped vertex `< depth`.
+        let ok = true
+        for pe in pat.edges {
+            if pe.0 == depth && pe.1 < depth {
+                if !has_edge_kind_between(store, sl, mapping[pe.1], pe.2) { ok = false; break }
+            } else if pe.1 == depth && pe.0 < depth {
+                if !has_edge_kind_between(store, mapping[pe.0], sl, pe.2) { ok = false; break }
+            }
+        }
+        if !ok { continue }
+        mapping[depth] = sl
+        used[sl] = true
+        vf2_backtrack(store, pat, depth + 1, mut mapping, mut used, mut matches, max_matches)
+        used[sl] = false
+        mapping[depth] = std.u64.MAX
+        if matches.len() >= max_matches { return }
+    }
+}
+
+priv fn has_edge_kind_between(store: HypergraphStore, a_sl: u64, b_sl: u64, kind: agent_wiki.model.EdgeKind) -> bool {
+    let a = agent_wiki.model.NodeId.new(a_sl + 1)
+    let b = agent_wiki.model.NodeId.new(b_sl + 1)
+    if store.incident_edges_view(a) is .Some(eids) {
+        for i in 0..eids.len() {
+            if store.edge_view(eids[i]) is .Some(e) {
+                if e.kind == kind && e.connects(b) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Semi-Naive Bottom-Up Stratified Datalog Engine with Explicit Proof Trees (Track 41)!
+@derive(Eq, Hash, Show)
+pub struct DatalogFact {
+    pub pred: str
+    pub a: str
+    pub b: str
+}
+
+pub struct DatalogDerived {
+    pub fact: DatalogFact
+    pub proof: str
+}
+
+/// Runs transitive + relational Datalog rules to fixpoint over base EDB facts returning derived facts + proofs!
+pub fn evaluate_datalog_transitive(
+    edb: Vec<DatalogFact>,
+    base_pred: str,
+    derived_pred: str,
+) -> Vec<DatalogDerived> {
+    let known: Set<str> = Set.new()
+    let out: Vec<DatalogDerived> = []
+    let edges: Vec<(str, str)> = []
+    let delta: Vec<(str, str)> = []
+
+    for f in edb {
+        if f.pred == base_pred {
+            edges.push((f.a.clone(), f.b.clone()))
+            let key = "${f.a}=>${f.b}"
+            if known.insert(key) {
+                delta.push((f.a.clone(), f.b.clone()))
+                out.push(DatalogDerived {
+                    fact: DatalogFact { pred: derived_pred.clone(), a: f.a.clone(), b: f.b.clone() },
+                    proof: "base:$base_pred(${f.a},${f.b})",
+                })
+            }
+        }
+    }
+
+    // Semi-naive fixpoint loop: only join NEW `delta` tuples against `edges`!
+    while !delta.is_empty() {
+        let next_delta: Vec<(str, str)> = []
+        for d in delta {
+            for e in edges {
+                if d.1 == e.0 && d.0 != e.1 {
+                    let key = "${d.0}=>${e.1}"
+                    if known.insert(key) {
+                        next_delta.push((d.0.clone(), e.1.clone()))
+                        out.push(DatalogDerived {
+                            fact: DatalogFact { pred: derived_pred.clone(), a: d.0.clone(), b: e.1.clone() },
+                            proof: "rule:$derived_pred(${d.0},${d.1}) & $base_pred(${e.0},${e.1})",
+                        })
+                    }
+                }
+            }
+        }
+        delta = move next_delta
+    }
+    out
+}
+
+test "chk dominators, tarjan SPOF, bidirectional dijkstra, VF2 motif, and semi-naive datalog" {
+    let store = HypergraphStore.new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let op = agent_wiki.model.Opinion.from_source(.CuratedWiki, 0.9)
+    let bt = agent_wiki.model.BiTemporal.at(now)
+    let n1 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Entity, "Gateway", "Ingress", now))
+    let n2 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Entity, "Auth", "SPOF choke point", now))
+    let n3 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.WikiPage, "Vault", "Secrets", now))
+    let n4 = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Skill, "RotateKey", "Key rotation", now))
+    let _ = try store.add_hyperedge(.FactRelation, "d1", [agent_wiki.model.Participant.new(n1, .Subject), agent_wiki.model.Participant.new(n2, .Object)], 1.0, op, bt)
+    let _ = try store.add_hyperedge(.FactRelation, "d2", [agent_wiki.model.Participant.new(n2, .Subject), agent_wiki.model.Participant.new(n3, .Object)], 1.0, op, bt)
+    let _ = try store.add_hyperedge(.SkillAppliesTo, "s1", [agent_wiki.model.Participant.new(n3, .Context), agent_wiki.model.Participant.new(n4, .Procedure)], 1.0, op, bt)
+
+    let doms = compute_dominators(store, n1)
+    assert doms.lookup(n3.raw) == .Some(n2.raw)
+
+    let spof = find_articulation_points_and_bridges(store)
+    assert spof.articulation_points.contains(n2) && spof.bridges.len() == 3
+
+    let sp = bidirectional_shortest_path(store, n1, n4)
+    assert sp is .Some((p, _)) && p.len() == 4
+
+    let pat = MotifPattern { node_kinds: [.Some(.WikiPage), .Some(.Skill)], edges: [(0, 1, .SkillAppliesTo)] }
+    let hits = match_motif_vf2(store, pat, 10)
+    assert hits.len() == 1 && hits[0][0] == n3 && hits[0][1] == n4
+
+    let derived = evaluate_datalog_transitive([
+        DatalogFact { pred: "calls", a: "api", b: "auth" },
+        DatalogFact { pred: "calls", a: "auth", b: "db" },
+    ], "calls", "reaches")
+    let found_trans = false
+    for d in derived { if d.fact.a == "api" && d.fact.b == "db" { found_trans = true } }
+    assert found_trans
+}

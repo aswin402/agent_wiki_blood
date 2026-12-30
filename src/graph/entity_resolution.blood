@@ -1,0 +1,134 @@
+namespace agent_wiki.graph
+
+/// Report from entity resolution / duplicate node merge.
+@derive(Eq, Show)
+pub struct EntityMergeReport {
+    pub canonical_id: agent_wiki.model.NodeId
+    pub merged_id: agent_wiki.model.NodeId
+    pub rewired_edges: u64
+    pub alias_added: str
+}
+
+/// Safely merges `duplicate_id` into `canonical_id`:
+/// - FIXES `agent_wiki_rs` bug: checks `duplicate.immutable` BEFORE rewiring any hyperedges!
+/// - Fuses Subjective Logic opinions, preserves aliases & tags, rewires incident hyperedges,
+///   and marks the duplicate `Superseded` with a `Supersedes` hyperedge.
+pub fn merge_entity_nodes(
+    mut store: HypergraphStore,
+    canonical_id: agent_wiki.model.NodeId,
+    duplicate_id: agent_wiki.model.NodeId,
+    now: agent_wiki.model.Timestamp,
+) -> EntityMergeReport fails { agent_wiki.WikiError } {
+    if canonical_id == duplicate_id {
+        fail agent_wiki.WikiError.InvalidInput("cannot merge a node into itself")
+    }
+    if !store.has_node(canonical_id) { fail agent_wiki.WikiError.NodeNotFound(canonical_id.raw) }
+    if !store.has_node(duplicate_id) { fail agent_wiki.WikiError.NodeNotFound(duplicate_id.raw) }
+
+    // Pre-check immutable BEFORE mutating any edge or node!
+    if store.nodes[duplicate_id.slot()].immutable {
+        fail agent_wiki.WikiError.InvalidInput("cannot merge immutable node ${duplicate_id.label()}")
+    }
+
+    let dup_title = store.nodes[duplicate_id.slot()].title.clone()
+    let dup_opinion = store.nodes[duplicate_id.slot()].opinion
+    let dup_trust = store.nodes[duplicate_id.slot()].source_trust
+    let dup_tags = store.nodes[duplicate_id.slot()].tags.clone()
+    let dup_triggers = store.nodes[duplicate_id.slot()].triggers.clone()
+
+    // Merge metadata & fuse beliefs onto canonical node.
+    let _ = store.with_node_mut(canonical_id) { mut canon =>
+        canon.opinion = canon.opinion.cumulative_fuse(dup_opinion)
+        if dup_trust.authority_rank() > canon.source_trust.authority_rank() {
+            canon.source_trust = dup_trust
+        }
+        for t in dup_tags {
+            if !canon.tags.contains(t) { canon.tags.push(t.clone()) }
+        }
+        for tr in dup_triggers {
+            if !canon.triggers.contains(tr) { canon.triggers.push(tr.clone()) }
+        }
+        let alias = dup_title.trim()
+        if !alias.is_empty() && alias != canon.title && !canon.triggers.contains(alias) {
+            canon.triggers.push(alias.clone())
+        }
+        canon.actr.record_access(now)
+        canon.version += 1
+    }
+
+    // Rewire all open incident hyperedges from duplicate_id -> canonical_id.
+    let inc = store.incidence[duplicate_id.slot()].clone()
+    let rewired: u64 = 0
+    for eid in inc {
+        let touched = false
+        let _ = store.with_edge_mut(eid) { mut e =>
+            if e.kind == .Supersedes { return }
+            let already_has_canon = e.connects(canonical_id)
+            let new_parts: Vec<agent_wiki.model.Participant> = []
+            for p in e.participants {
+                if p.node == duplicate_id {
+                    touched = true
+                    if !already_has_canon {
+                        new_parts.push(agent_wiki.model.Participant.new(canonical_id, p.role))
+                        already_has_canon = true
+                    }
+                } else {
+                    new_parts.push(p)
+                }
+            }
+            if touched && new_parts.len() >= 2 {
+                e.participants = move new_parts
+            } else {
+                touched = false
+            }
+        }
+        if touched {
+            if !store.incidence[canonical_id.slot()].contains(eid) {
+                store.incidence[canonical_id.slot()].push(eid)
+            }
+            rewired += 1
+        }
+    }
+
+    // Mark duplicate Superseded & add Supersedes link.
+    let _ = store.with_node_mut(duplicate_id) { mut dup =>
+        dup.status = .Superseded
+        dup.temporal.close_valid(now)
+        dup.version += 1
+    }
+    let _ = store.add_hyperedge(
+        .Supersedes,
+        "entity_merge",
+        [
+            agent_wiki.model.Participant.new(duplicate_id, .Older),
+            agent_wiki.model.Participant.new(canonical_id, .Newer),
+        ],
+        1.0,
+        dup_opinion,
+        agent_wiki.model.BiTemporal.at(now),
+    )?
+
+    EntityMergeReport {
+        canonical_id,
+        merged_id: duplicate_id,
+        rewired_edges: rewired,
+        alias_added: dup_title,
+    }
+}
+
+test "entity merge refuses immutable duplicate without rewiring edges" {
+    let s = HypergraphStore.new()
+    let t0 = agent_wiki.model.Timestamp.new(10)
+    let a = s.insert_raw_node(agent_wiki.model.NodeDraft.new(.Entity, "Postgres", "Primary DB", t0))
+    let b = s.insert_raw_node(agent_wiki.model.NodeDraft.new(.Entity, "PostgreSQL", "Immutable copy", t0).with_immutable(true))
+    let c = s.insert_raw_node(agent_wiki.model.NodeDraft.new(.Entity, "App", "Service", t0))
+    let e = s.add_directed_edge(.FactRelation, "uses", agent_wiki.model.Participant.new(c, .Subject), agent_wiki.model.Participant.new(b, .Object), 1.0, t0)?
+    let res = try merge_entity_nodes(mut s, a, b, t0)
+    assert res.is_err()
+    // Edge must STILL point to b, NOT rewound/mutated!
+    if s.edge_view(e) is .Some(ev) {
+        assert ev.connects(b) && !ev.connects(a)
+    } else {
+        assert false
+    }
+}

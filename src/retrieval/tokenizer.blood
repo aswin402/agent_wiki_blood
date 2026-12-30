@@ -1,0 +1,434 @@
+namespace agent_wiki.retrieval
+
+/// Centralized closed-class function word check (zero allocations; ASCII lowercase expected).
+pub fn is_stopword_bytes(w: [u8]) -> bool {
+    let n = w.len()
+    if n < 2 || n > 6 { return n < 2 }
+    // Fast length-switched byte comparison — compiles to clean jump table, zero heap!
+    if n == 2 {
+        let a = w[0]
+        let b = w[1]
+        return (a == 'a' && (b == 'n' || b == 's' || b == 't'))
+            || (a == 'b' && (b == 'e' || b == 'y'))
+            || (a == 'd' && b == 'o')
+            || (a == 'i' && (b == 'f' || b == 'n' || b == 's' || b == 't'))
+            || (a == 'm' && (b == 'e' || b == 'y'))
+            || (a == 'n' && b == 'o')
+            || (a == 'o' && (b == 'f' || b == 'n' || b == 'r'))
+            || (a == 't' && b == 'o')
+            || (a == 'w' && b == 'e')
+    }
+    if n == 3 {
+        let a = w[0]
+        let b = w[1]
+        let c = w[2]
+        return (a == 'a' && b == 'n' && c == 'd')
+            || (a == 'a' && b == 'r' && c == 'e')
+            || (a == 'c' && b == 'a' && c == 'n')
+            || (a == 'd' && b == 'i' && c == 'd')
+            || (a == 'f' && b == 'o' && c == 'r')
+            || (a == 'h' && b == 'a' && (c == 'd' || c == 's'))
+            || (a == 'h' && b == 'o' && c == 'w')
+            || (a == 'i' && b == 't' && c == 's')
+            || (a == 'n' && b == 'o' && c == 't')
+            || (a == 'o' && b == 'u' && c == 'r')
+            || (a == 't' && b == 'h' && c == 'e')
+            || (a == 'u' && b == 's' && c == 'e')
+            || (a == 'v' && b == 'i' && c == 'a')
+            || (a == 'w' && b == 'a' && c == 's')
+            || (a == 'w' && b == 'h' && (c == 'o' || c == 'y'))
+            || (a == 'y' && b == 'o' && c == 'u')
+    }
+    let s = std.text.from_utf8_slice(w) catch { _ => return false }
+    s == "also" || s == "been" || s == "does" || s == "from" || s == "have"
+        || s == "into" || s == "just" || s == "only" || s == "tell" || s == "than"
+        || s == "that" || s == "them" || s == "then" || s == "they" || s == "this"
+        || s == "were" || s == "what" || s == "when" || s == "whom" || s == "will"
+        || s == "with" || s == "your" || s == "about" || s == "after" || s == "could"
+        || s == "their" || s == "there" || s == "these" || s == "those" || s == "using"
+        || s == "where" || s == "which" || s == "would" || s == "before" || s == "please"
+        || s == "should"
+}
+
+pub fn is_function_word(word: str) -> bool {
+    let w = word.trim()
+    if w.len() < 2 { return true }
+    let low = std.text.ascii_lower_str(w)
+    is_stopword_bytes(std.bytes.of_str(low).view_of())
+}
+
+/// Shared whole-token linguistic polarity & normative modality flags.
+@derive(Copy, Eq, Show)
+pub struct TextPolarity {
+    pub has_negation: bool
+    pub has_normative: bool
+    pub has_pitfall: bool
+}
+
+pub fn tokenize_raw_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw: [u8] = text
+    let n = raw.len()
+    let cur = std.bytes.Bytes.with_capacity(32)
+    for i in 0..n {
+        let b = raw[i]
+        if std.text.is_ascii_alnum(b) || b == '_' || b == '\'' || b >= 128 {
+            cur.push_byte(std.text.ascii_lower(b))
+        } else if !cur.is_empty() {
+            flush_raw_word(mut cur, mut out)
+        }
+    }
+    if !cur.is_empty() { flush_raw_word(mut cur, mut out) }
+    out
+}
+
+priv fn flush_raw_word(mut cur: std.bytes.Bytes, mut out: Vec<str>) {
+    let v = cur.view_of()
+    let start: u64 = 0
+    let end = v.len()
+    while start < end && v[start] == '\'' { start += 1 }
+    while end > start && v[end - 1] == '\'' { end -= 1 }
+    if end > start {
+        if (try std.text.from_utf8_slice(v[start..end])) is .Ok(s) {
+            out.push(move s)
+        }
+    }
+    cur.clear()
+}
+
+/// Whole-word ASCII-case-insensitive match without substring false positives.
+pub fn has_whole_word(text: str, target: str) -> bool {
+    let t = std.text.ascii_lower_str(target.trim())
+    if t.is_empty() { return false }
+    let n = text.len()
+    let cur = std.bytes.Bytes.with_capacity(32)
+    for i in 0..n {
+        let b = text.byte(i)
+        if std.text.is_ascii_alnum(b) || b >= 128 {
+            cur.push_byte(std.text.ascii_lower(b))
+        } else if !cur.is_empty() {
+            if bytes_eq_str(cur.view_of(), t) { return true }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() && bytes_eq_str(cur.view_of(), t) { return true }
+    false
+}
+
+priv fn bytes_eq_str(bs: [u8], s: str) -> bool {
+    if bs.len() != s.len() { return false }
+    for i in 0..bs.len() {
+        if bs[i] != s.byte(i) { return false }
+    }
+    true
+}
+
+/// Compositional token window co-occurrence check (`<= window` token distance).
+pub fn has_token_window_cooccurrence(raw_words: Vec<str>, set_a: Vec<str>, set_b: Vec<str>, window: u64) -> bool {
+    let pos_a: Vec<u64> = []
+    let pos_b: Vec<u64> = []
+    for i in 0..raw_words.len() {
+        let w = raw_words[i]
+        if matches_stem_set(w, set_a) { pos_a.push(i) }
+        if matches_stem_set(w, set_b) { pos_b.push(i) }
+    }
+    for ia in pos_a {
+        for ib in pos_b {
+            if ia != ib {
+                let d = if ia > ib { ia - ib } else { ib - ia }
+                if d <= window { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn matches_stem_set(tok: str, stems: Vec<str>) -> bool {
+    for s in stems {
+        if tok == s { return true }
+        if s.len() >= 4 && tok.starts_with(s) && tok.len() <= s.len() + 5 {
+            let all_alpha = true
+            for k in s.len()..tok.len() {
+                if !std.text.is_ascii_alpha(tok.byte(k)) { all_alpha = false; break }
+            }
+            if all_alpha { return true }
+        }
+    }
+    false
+}
+
+pub fn analyze_text_polarity(text: str) -> TextPolarity {
+    let words = tokenize_raw_words(text)
+    let has_neg = false
+    let has_norm = false
+    let has_pit = false
+    let n = words.len()
+    for i in 0..n {
+        let s = words[i]
+        let next_is_not = (i + 1 < n) && (words[i + 1] == "not")
+        if s == "never" || s == "no" || s == "not" || s == "don't" || s == "dont"
+            || s == "cannot" || s == "can't" || s == "cant" || s == "won't" || s == "wont"
+            || s == "shouldn't" || s == "mustn't" || s == "disabled" || s == "disable"
+            || s == "forbidden" || s == "forbid" || s == "prohibited" || s == "prohibit"
+            || s == "false" || s == "none"
+            || ((s == "do" || s == "must" || s == "should") && next_is_not)
+        {
+            has_neg = true
+        }
+        if s == "must" || s == "always" || s == "require" || s == "required" || s == "requires"
+            || s == "verify" || s == "verified" || s == "enforce" || s == "enforced" || s == "enforces"
+            || s == "prefer" || s == "preferred" || s == "prefers" || s == "should"
+            || s == "mandatory" || s == "forbid" || s == "forbidden"
+        {
+            has_norm = true
+        }
+        if s == "never" || s == "avoid" || s == "pitfall" || s == "pitfalls"
+            || s == "regression" || s == "regressions" || s == "failure" || s == "failures"
+            || s == "deadlock" || s == "deadlocks" || s == "warning" || s == "warnings"
+            || s == "forbid" || s == "forbidden" || s == "corrupt" || s == "corruption"
+            || s == "panic" || s == "crash"
+            || ((s == "do" || s == "must") && next_is_not)
+        {
+            has_pit = true
+        }
+    }
+    TextPolarity { has_negation: has_neg, has_normative: has_norm, has_pitfall: has_pit }
+}
+
+/// Zero-allocation byte-streaming identifier-aware tokenizer with camelCase/snake_case splitting
+/// and in-place light stemming. Reuses ONE `std.bytes.Bytes` scratch buffer across the whole text!
+pub fn for_each_token_bytes(text: str, f: ([u8]) -> ()) {
+    let cur = std.bytes.Bytes.with_capacity(32)
+    let prev_lower = false
+    let raw: [u8] = text
+    let n = raw.len()
+    for i in 0..n {
+        let b = raw[i]
+        if std.text.is_ascii_alnum(b) {
+            let is_up = std.text.is_ascii_upper(b)
+            if is_up && prev_lower && !cur.is_empty() {
+                emit_normalized_bytes(mut cur, f)
+                cur.clear()
+            }
+            cur.push_byte(std.text.ascii_lower(b))
+            prev_lower = std.text.is_ascii_lower(b)
+        } else if b >= 128 {
+            cur.push_byte(b)
+            prev_lower = false
+        } else {
+            if !cur.is_empty() {
+                emit_normalized_bytes(mut cur, f)
+                cur.clear()
+            }
+            prev_lower = false
+        }
+    }
+    if !cur.is_empty() {
+        emit_normalized_bytes(mut cur, f)
+    }
+}
+
+/// Caller-supplied scratch-buffer variant for ZERO allocations even across multiple calls!
+pub fn for_each_token_bytes_with_buf(text: str, mut cur: std.bytes.Bytes, f: ([u8]) -> ()) {
+    cur.clear()
+    let prev_lower = false
+    let raw: [u8] = text
+    let n = raw.len()
+    for i in 0..n {
+        let b = raw[i]
+        if std.text.is_ascii_alnum(b) {
+            let is_up = std.text.is_ascii_upper(b)
+            if is_up && prev_lower && !cur.is_empty() {
+                emit_normalized_bytes(mut cur, f)
+                cur.clear()
+            }
+            cur.push_byte(std.text.ascii_lower(b))
+            prev_lower = std.text.is_ascii_lower(b)
+        } else if b >= 128 {
+            cur.push_byte(b)
+            prev_lower = false
+        } else {
+            if !cur.is_empty() {
+                emit_normalized_bytes(mut cur, f)
+                cur.clear()
+            }
+            prev_lower = false
+        }
+    }
+    if !cur.is_empty() {
+        emit_normalized_bytes(mut cur, f)
+        cur.clear()
+    }
+}
+
+priv fn emit_normalized_bytes(mut buf: std.bytes.Bytes, f: ([u8]) -> ()) {
+    if is_stopword_bytes(buf.view_of()) { return }
+    light_stem_bytes_in_place(mut buf)
+    if !is_stopword_bytes(buf.view_of()) {
+        f(buf.view_of())
+    }
+}
+
+priv fn light_stem_bytes_in_place(mut buf: std.bytes.Bytes) {
+    let n = buf.len()
+    if n <= 4 { return }
+    let v = buf.view_of()
+    for i in 0..n {
+        if std.text.is_ascii_digit(v[i]) { return }
+    }
+    // "ies" -> "y" when len >= 6
+    if n >= 6 && v[n - 3] == 'i' && v[n - 2] == 'e' && v[n - 1] == 's' {
+        buf.truncate(n - 3)
+        buf.push_byte('y')
+        return
+    }
+    // "ing" (len - 3 >= 4 -> len >= 7)
+    if n >= 7 && v[n - 3] == 'i' && v[n - 2] == 'n' && v[n - 1] == 'g' {
+        buf.truncate(n - 3)
+        return
+    }
+    // "ed" | "es" | "ly" (len - 2 >= 4 -> len >= 6)
+    if n >= 6 {
+        let a = v[n - 2]
+        let b = v[n - 1]
+        if (a == 'e' && (b == 'd' || b == 's')) || (a == 'l' && b == 'y') {
+            buf.truncate(n - 2)
+            return
+        }
+    }
+    // trailing 's' (not "ss", not "us", len > 4)
+    if v[n - 1] == 's' && v[n - 2] != 's' && v[n - 2] != 'u' {
+        buf.truncate(n - 1)
+    }
+}
+
+pub fn tokenize(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for_each_token_bytes(text) { bs =>
+        if (try std.text.from_utf8_slice(bs)) is .Ok(s) {
+            out.push(move s)
+        }
+    }
+    out
+}
+
+/// Compact `(trigram_hash, l2_weight)` entry for flat trigram arenas.
+@derive(Copy, Eq, Show)
+pub struct TrigramEntry {
+    pub hash: u32
+    pub weight: f64
+}
+
+@overflow(wrap)
+pub fn hash_trigram_bytes(bs: [u8], start: u64, len: u64) -> u32 {
+    let h: u32 = 2_166_136_261
+    for i in 0..len {
+        h = (h ^ bs[start + i].to_u32()) * 16_777_619
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn fnv1a_64_bytes(bs: [u8]) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..bs.len() {
+        h = (h ^ bs[i].to_u64()) * 0x0100_0000_01b3
+    }
+    h
+}
+
+@overflow(wrap)
+pub fn fnv1a_64_str(s: str) -> u64 {
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for i in 0..s.len() {
+        h = (h ^ s.byte(i).to_u64()) * 0x0100_0000_01b3
+    }
+    h
+}
+
+/// Appends raw unmerged trigrams from `text` into `out` with zero heap string allocations.
+pub fn push_raw_trigrams(text: str, mut scratch: std.bytes.Bytes, mut out: Vec<TrigramEntry>) {
+    for_each_token_bytes_with_buf(text, mut scratch) { bs =>
+        let len = bs.len()
+        if len < 3 {
+            out.push(TrigramEntry { hash: hash_trigram_bytes(bs, 0, len), weight: 1.0 })
+        } else {
+            for i in 0..(len - 2) {
+                out.push(TrigramEntry { hash: hash_trigram_bytes(bs, i, 3), weight: 1.0 })
+            }
+        }
+    }
+}
+
+/// Sorts, merges duplicate hashes, and L2-normalizes a trigram buffer in place.
+pub fn finalize_trigrams(mut out: Vec<TrigramEntry>) {
+    if out.is_empty() { return }
+    out.sort_by { a, b =>
+        if a.hash < b.hash { .Less } else if a.hash > b.hash { .Greater } else { .Equal }
+    }
+    let write: u64 = 0
+    for read in 0..out.len() {
+        let item = out[read]
+        if write > 0 && out[write - 1].hash == item.hash {
+            out[write - 1].weight += item.weight
+        } else {
+            out[write] = item
+            write += 1
+        }
+    }
+    out.truncate(write)
+    let norm_sq: f64 = 0.0
+    for i in 0..out.len() {
+        let w = out[i].weight
+        norm_sq += w * w
+    }
+    let norm = std.f64.sqrt(norm_sq)
+    if norm > 1.0e-12 {
+        let inv = 1.0 / norm
+        for i in 0..out.len() {
+            out[i].weight *= inv
+        }
+    }
+}
+
+/// Extracts L2-normalized sorted trigram weights into caller-owned `out` with zero per-token allocs.
+pub fn char_trigram_weights_vec(text: str, mut out: Vec<TrigramEntry>) {
+    out.clear()
+    let scratch = std.bytes.Bytes.with_capacity(32)
+    push_raw_trigrams(text, mut scratch, mut out)
+    finalize_trigrams(mut out)
+}
+
+/// Computes token Jaccard similarity between two texts.
+pub fn token_jaccard(a: str, b: str) -> f64 {
+    let sa: Set<str> = Set.new()
+    for t in tokenize(a) { let _ = sa.insert(t.clone()) }
+    let sb: Set<str> = Set.new()
+    for t in tokenize(b) { let _ = sb.insert(t.clone()) }
+    if sa.is_empty() || sb.is_empty() { return 0.0 }
+    let inter: u64 = 0
+    let items = sa.items_view()
+    for i in 0..items.len() {
+        if sb.contains(items[i]) { inter += 1 }
+    }
+    let uni = sa.len() + sb.len() - inter
+    if uni == 0 { 0.0 } else { inter.to_f64() / uni.to_f64() }
+}
+
+test "tokenizer splits camelCase snake_case and checks whole word polarity" {
+    let toks = tokenize("deployCluster_v2 using kubeConfig")
+    assert toks.contains("deploy")
+    assert toks.contains("cluster")
+    assert toks.contains("v2")
+    assert toks.contains("kube")
+    assert toks.contains("config")
+
+    assert has_whole_word("verified_test_runner", "test")
+    assert !has_whole_word("protester latest_bot contestant", "test")
+
+    let pf = analyze_text_polarity("Nevertheless we bought mustard sauce.")
+    assert !pf.has_negation && !pf.has_normative
+
+    let pt = analyze_text_polarity("Must verify schemas and never skip migrations.")
+    assert pt.has_negation && pt.has_normative && pt.has_pitfall
+}

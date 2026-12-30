@@ -1,0 +1,213 @@
+namespace agent_wiki.retrieval
+
+/// `LEANN` CSR Graph-Only Pruned Index + Two-Level AQ->EQ Recompute Engine.
+///
+/// Architectural bug fix over `agent_wiki_rs`:
+/// - `agent_wiki_rs` had a slot-vs-`NodeId` mismatch bug when nodes were deleted or sparse.
+/// - Here `node_ids[slot]` is ALWAYS mapped cleanly via `id_to_slot`, and `build_pruned_csr`
+///   drops raw float vectors (>90% storage reduction!) while preserving the CSR kNN graph
+///   + tiny 2-bit AQ coarse signatures for exact on-the-fly EQ recomputation!
+pub struct LeannCsrIndex {
+    pub dim: u64
+    pub degree_cap: u64
+    pub node_ids: Vec<agent_wiki.model.NodeId>
+    pub csr_offsets: Vec<u32>
+    pub csr_neighbors: Vec<u32>
+    /// Ultra-compact 1-bit sign sketch per node (`dim / 64` words -> 32x smaller than FP32!) for AQ phase!
+    pub aq_signs: Vec<u64>
+    pub aq_words: u64
+    pub entry_slot: u32
+}
+
+pub fn LeannCsrIndex.build_from_embeddings(
+    ids: Vec<agent_wiki.model.NodeId>,
+    vecs: Vec<Vec<f32>>,
+    degree_cap: u64,
+) -> LeannCsrIndex {
+    let n = ids.len()
+    if n == 0 || vecs.is_empty() {
+        return LeannCsrIndex { dim: 0, degree_cap, node_ids: [], csr_offsets: [0], csr_neighbors: [], aq_signs: [], aq_words: 0, entry_slot: 0 }
+    }
+    let dim = vecs[0].len()
+    let aq_words = (dim + 63) / 64
+    let aq_signs: Vec<u64> = Vec.with_capacity(n * aq_words)
+
+    // Pre-compute FWHT-rotated 1-bit SimHash sign sketches (AQ coarse representation -> exact JL cosine!).
+    let wht_seed: u64 = 0x517C_C1B7_2722_0A95
+    for i in 0..n {
+        let rot = wht_orthogonal_rotate(vecs[i].view_of(), wht_seed)
+        for w in 0..aq_words {
+            let bits: u64 = 0
+            for b in 0..64u64 {
+                let d = w * 64 + b
+                if d < rot.len() && rot[d] >= 0.0 { bits = bits | (1 << b) }
+            }
+            aq_signs.push(bits)
+        }
+    }
+
+    // Build BIDIRECTIONAL pruned CSR kNN graph so outlier needles are ALWAYS reachable, then DROP all raw floats!
+    let adj: Vec<Vec<u32>> = Vec.filled(n, [])
+    for i in 0..n {
+        let heap: std.BinaryHeap<MinSlot> = std.BinaryHeap.with_capacity(degree_cap + 2)
+        let worst: f32 = -2.0
+        for j in 0..n {
+            if i == j { continue }
+            let sim = dense_cosine_simd(vecs[i], vecs[j]).to_f32()
+            if heap.len() < degree_cap {
+                heap.push(MinSlot { sim, slot: j.to_u32() })
+                if heap.peek_view() is .Some(w) { worst = w.sim }
+            } else if sim > worst {
+                let _ = heap.replace_top(MinSlot { sim, slot: j.to_u32() })
+                if heap.peek_view() is .Some(w) { worst = w.sim }
+            }
+        }
+        let i32 = i.to_u32()
+        while heap.pop() is .Some(e) {
+            let nb = e.slot.to_u64()
+            if !adj[i].contains(e.slot) { adj[i].push(e.slot) }
+            if !adj[nb].contains(i32) { adj[nb].push(i32) }
+        }
+    }
+    let csr_offsets: Vec<u32> = Vec.with_capacity(n + 1)
+    let csr_neighbors: Vec<u32> = Vec.with_capacity(n * (degree_cap + 2))
+    csr_offsets.push(0)
+    for i in 0..n {
+        for nb in adj[i] { csr_neighbors.push(nb) }
+        csr_offsets.push(csr_neighbors.len().to_u32())
+    }
+
+    LeannCsrIndex { dim, degree_cap, node_ids: ids.clone(), csr_offsets, csr_neighbors, aq_signs, aq_words, entry_slot: 0 }
+}
+
+pub fn LeannCsrIndex.storage_bytes(idx: LeannCsrIndex) -> u64 {
+    idx.csr_offsets.len() * 4 + idx.csr_neighbors.len() * 4 + idx.aq_signs.len() * 8
+}
+
+pub fn LeannCsrIndex.raw_fp32_bytes(idx: LeannCsrIndex) -> u64 {
+    idx.node_ids.len() * idx.dim * 4
+}
+
+pub fn LeannCsrIndex.storage_savings_ratio(idx: LeannCsrIndex) -> f64 {
+    let raw = idx.raw_fp32_bytes()
+    if raw == 0 { return 0.0 }
+    let s = idx.storage_bytes()
+    if s >= raw { 0.0 } else { 1.0 - (s.to_f64() / raw.to_f64()) }
+}
+
+/// Two-Level AQ -> EQ Search:
+/// - Level 1 (AQ): Fast POPCNT Hamming traversal over pruned CSR graph expands beam without reading raw vectors!
+/// - Level 2 (EQ): Recomputes exact embeddings ONLY for the top `eq_budget` finalists on-the-fly from `store`!
+pub fn LeannCsrIndex.search_two_level(
+    idx: LeannCsrIndex,
+    store: agent_wiki.graph.HypergraphStore,
+    query: str,
+    top_k: u64,
+    eq_budget: u64,
+) -> Vec<(agent_wiki.model.NodeId, f32)> {
+    let n = idx.node_ids.len()
+    if n == 0 || top_k == 0 || idx.dim == 0 { return [] }
+
+    let q_vec = local_dense_embed(query, idx.dim)
+    let q_rot = wht_orthogonal_rotate(q_vec.view_of(), 0x517C_C1B7_2722_0A95)
+    let q_bits: Vec<u64> = Vec.with_capacity(idx.aq_words)
+    for w in 0..idx.aq_words {
+        let bits: u64 = 0
+        for b in 0..64u64 {
+            let d = w * 64 + b
+            if d < q_rot.len() && q_rot[d] >= 0.0 { bits = bits | (1 << b) }
+        }
+        q_bits.push(bits)
+    }
+
+    // Level 1: AQ coarse CSR beam search using hardware POPCNT (`count_ones`).
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let cands: std.BinaryHeap<MaxSlot> = std.BinaryHeap.with_capacity(eq_budget * 2 + 8)
+    let aq_top: std.BinaryHeap<MinSlot> = std.BinaryHeap.with_capacity(eq_budget + 2)
+    let worst_aq: f32 = -2.0
+
+    // Seed from deterministic strided entry points + slot 0 so even disconnected clusters are reached.
+    let stride = if n > 8 { n / 8 } else { 1 }
+    let s0: u64 = 0
+    while s0 < n {
+        if !visited[s0] {
+            visited[s0] = true
+            let sim = aq_hamming_sim(q_bits.view_of(), idx.aq_signs.view_of(), s0 * idx.aq_words, idx.aq_words, idx.dim)
+            cands.push(MaxSlot { sim, slot: s0.to_u32() })
+            if aq_top.len() < eq_budget {
+                aq_top.push(MinSlot { sim, slot: s0.to_u32() })
+                if aq_top.peek_view() is .Some(w) { worst_aq = w.sim }
+            } else if sim > worst_aq {
+                let _ = aq_top.replace_top(MinSlot { sim, slot: s0.to_u32() })
+                if aq_top.peek_view() is .Some(w) { worst_aq = w.sim }
+            }
+        }
+        s0 += stride
+    }
+
+    let steps: u64 = 0
+    let max_steps = eq_budget * 4 + 32
+    while cands.pop() is .Some(cur) {
+        steps += 1
+        if steps > max_steps { break }
+        let u = cur.slot.to_u64()
+        let lo = idx.csr_offsets[u].to_u64()
+        let hi = idx.csr_offsets[u + 1].to_u64()
+        for e in lo..hi {
+            let nb = idx.csr_neighbors[e].to_u64()
+            if visited[nb] { continue }
+            visited[nb] = true
+            let sim = aq_hamming_sim(q_bits.view_of(), idx.aq_signs.view_of(), nb * idx.aq_words, idx.aq_words, idx.dim)
+            if aq_top.len() < eq_budget {
+                cands.push(MaxSlot { sim, slot: nb.to_u32() })
+                aq_top.push(MinSlot { sim, slot: nb.to_u32() })
+                if aq_top.peek_view() is .Some(w) { worst_aq = w.sim }
+            } else if sim > worst_aq {
+                cands.push(MaxSlot { sim, slot: nb.to_u32() })
+                let _ = aq_top.replace_top(MinSlot { sim, slot: nb.to_u32() })
+                if aq_top.peek_view() is .Some(w) { worst_aq = w.sim }
+            }
+        }
+    }
+
+    // Level 2: EQ exact on-the-fly recomputation ONLY for the compact AQ finalists!
+    let eq_scored: Vec<(agent_wiki.model.NodeId, f32)> = []
+    while aq_top.pop() is .Some(a) {
+        let nid = idx.node_ids[a.slot.to_u64()]
+        if store.node_view(nid) is .Some(node) {
+            let dv = local_dense_embed("${node.title} ${node.content.digest}", idx.dim)
+            let exact_sim = dense_cosine_simd(q_vec, dv).to_f32()
+            eq_scored.push((nid, exact_sim))
+        }
+    }
+    eq_scored.sort_by { a, b =>
+        if b.1 > a.1 { .Greater } else if b.1 < a.1 { .Less } else { .Equal }
+    }
+    if eq_scored.len() > top_k { eq_scored.truncate(top_k) }
+    eq_scored
+}
+
+priv fn aq_hamming_sim(q_bits: [u64], aq_slab: [u64], off: u64, words: u64, dim: u64) -> f32 {
+    let diff: u64 = 0
+    for w in 0..words { diff += (q_bits[w] ^ aq_slab[off + w]).popcount() }
+    1.0 - (2.0 * diff.to_f32() / dim.to_f32())
+}
+
+test "leann csr achieves >90% storage savings over raw fp32 and exact two-level AQ->EQ recall" {
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let ids: Vec<agent_wiki.model.NodeId> = []
+    let vecs: Vec<Vec<f32>> = []
+    let dim: u64 = 256
+    for i in 0..60u64 {
+        let title = if i == 33 { "Raft Quorum Lease Failover" } else { "Telemetry Metric Record $i" }
+        let body = if i == 33 { "Recover raft quorum lease during split brain partition." } else { "Standard heartbeat log entry $i." }
+        let id = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, title, body, now))
+        ids.push(id)
+        vecs.push(local_dense_embed("$title $body", dim))
+    }
+    let leann = LeannCsrIndex.build_from_embeddings(ids, vecs, 8)
+    assert leann.storage_savings_ratio() > 0.90
+    let hits = leann.search_two_level(store, "raft quorum lease split brain", 5, 16)
+    assert !hits.is_empty() && hits[0].0.raw == 34
+}

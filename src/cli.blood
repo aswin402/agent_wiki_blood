@@ -1,0 +1,142 @@
+namespace agent_wiki
+
+/// Production CLI Entrypoint for `agent_wiki_blood` supporting `bench`, `search`, `pack`,
+/// `sync`, `lint`, `stats`, `mcp`, and `daemon` subcommands!
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    if args.is_empty() || args[0] == "bench" {
+        let report = agent_wiki.bench.run_full_benchmarks()
+        let rb: [u8] = report
+        std.sys.Stdio.write_out(rb)?
+        return 0
+    }
+
+    let cmd = args[0]
+    let now = agent_wiki.model.Timestamp.new(1000)
+
+    if cmd == "stats" && args.len() >= 2 {
+        let db = args[1]
+        let (store, _) = agent_wiki.io.load_binary_snapshot(db) catch {
+            e => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(e)}")
+                return 1
+            }
+        }
+        let s = "AgentWiki Blood Store ($db): nodes=${store.node_count()} edges=${store.edge_count()} rev=${store.revision}\n"
+        let sb: [u8] = s
+        std.sys.Stdio.write_out(sb)?
+        return 0
+    }
+
+    if cmd == "sync" && args.len() >= 3 {
+        let dir = args[1]
+        let db = args[2]
+        let wiki = AgentWiki.new()
+        if (try agent_wiki.io.load_binary_snapshot(db)) is .Ok((st, _)) { wiki.store = move st }
+        let rep = wiki.sync_dir(dir, now) catch {
+            e => {
+                std.sys.Stdio.eprintln("sync error: ${std.text.show(e)}")
+                return 1
+            }
+        }
+        let info = agent_wiki.io.save_binary_snapshot(wiki.store, db) catch {
+            e => {
+                std.sys.Stdio.eprintln("save error: ${std.text.show(e)}")
+                return 1
+            }
+        }
+        let msg = "synced ${rep.files_synced} files (${rep.files_skipped} skipped, ${rep.claims_extracted} claims, ${rep.edges_wired} edges) -> $db (${info.bytes} B)\n"
+        let mb: [u8] = msg
+        std.sys.Stdio.write_out(mb)?
+        return 0
+    }
+
+    if cmd == "search" && args.len() >= 3 {
+        let db = args[1]
+        let q = args[2]
+        let wiki = AgentWiki.new()
+        let (st, _) = agent_wiki.io.load_binary_snapshot(db) catch {
+            e => {
+                std.sys.Stdio.eprintln("load error: ${std.text.show(e)}")
+                return 1
+            }
+        }
+        wiki.store = move st
+        let res = wiki.search(agent_wiki.retrieval.QueryRequest.current(q, now).with_top_k(10))
+        let out = std.text.Builder.new()
+        for sn in res.ranked {
+            if wiki.store.node_view(sn.node_id) is .Some(n) {
+                out.push_str("${n.id.label()} [${std.text.show(n.kind)}] ${n.title} :: ${n.content.digest}\n")
+            }
+        }
+        let s = out.finish()
+        let sb: [u8] = s
+        std.sys.Stdio.write_out(sb)?
+        return 0
+    }
+
+    if cmd == "pack" && args.len() >= 4 {
+        let db = args[1]
+        let b_opt: Option<u64> = try std.num.parse_u64(args[2])
+        let budget = b_opt ?? 600
+        let q = args[3]
+        let wiki = AgentWiki.new()
+        let (st, _) = agent_wiki.io.load_binary_snapshot(db) catch {
+            e => {
+                std.sys.Stdio.eprintln("load error: ${std.text.show(e)}")
+                return 1
+            }
+        }
+        wiki.store = move st
+        let pkt = wiki.pack(agent_wiki.retrieval.QueryRequest.current(q, now), agent_wiki.retrieval.PackerConfig.with_budget(budget))
+        let pb: [u8] = pkt.rendered
+        std.sys.Stdio.write_out(pb)?
+        return 0
+    }
+
+    if cmd == "lint" && args.len() >= 2 {
+        let db = args[1]
+        let (store, _) = agent_wiki.io.load_binary_snapshot(db) catch {
+            e => {
+                std.sys.Stdio.eprintln("load error: ${std.text.show(e)}")
+                return 1
+            }
+        }
+        let issues = agent_wiki.evolve.lint_wiki(store, now)
+        let out = std.text.Builder.new()
+        out.push_str("Lint checks complete: ${issues.len()} issue(s)\n")
+        for is_item in issues {
+            out.push_str("  [#${is_item.check_id} ${is_item.severity}] ${is_item.message}\n")
+        }
+        let s = out.finish()
+        let sb: [u8] = s
+        std.sys.Stdio.write_out(sb)?
+        return 0
+    }
+
+    if cmd == "mcp" && args.len() >= 2 {
+        let db = args[1]
+        let wiki = AgentWiki.new()
+        if (try agent_wiki.io.load_binary_snapshot(db)) is .Ok((st, _)) { wiki.store = move st }
+        agent_wiki.io.serve_mcp_stdio(mut wiki, .Core, now)?
+        return 0
+    }
+
+    if cmd == "daemon" && args.len() >= 3 {
+        let db = args[1]
+        let sock = args[2]
+        let wiki = AgentWiki.new()
+        if (try agent_wiki.io.load_binary_snapshot(db)) is .Ok((st, _)) { wiki.store = move st }
+        agent_wiki.io.serve_warm_daemon_unix(mut wiki, sock, now) catch {
+            e => {
+                std.sys.Stdio.eprintln("daemon error: ${std.text.show(e)}")
+                return 1
+            }
+        }
+        return 0
+    }
+
+    let help = "Usage: agent_wiki [bench | stats <db> | sync <dir> <db> | search <db> <q> | pack <db> <budget> <q> | lint <db> | mcp <db> | daemon <db> <sock>]\n"
+    let hb: [u8] = help
+    std.sys.Stdio.write_out(hb)?
+    0
+}

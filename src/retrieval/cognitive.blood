@@ -1,0 +1,918 @@
+namespace agent_wiki.retrieval
+
+/// Tunable fusion weights (also evolved by the `MemEvolve` bilevel meta-optimizer).
+@derive(Copy, Eq, Show)
+pub struct RetrievalWeights {
+    pub w_lexical: f64
+    pub w_ppr: f64
+    pub w_actr: f64
+    pub w_belief: f64
+    pub w_bandit: f64
+    pub pitfall_penalty: f64
+    pub ppr: HypergraphPprConfig
+}
+
+pub fn RetrievalWeights.default_new() -> RetrievalWeights {
+    RetrievalWeights {
+        w_lexical: 0.36,
+        w_ppr: 0.44,
+        w_actr: 0.07,
+        w_belief: 0.13,
+        w_bandit: 1.85,
+        pitfall_penalty: 0.55,
+        ppr: HypergraphPprConfig.default_new(),
+    }
+}
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum SearchRecipe {
+    Default
+    FocalProximity
+    EpisodeCorroborated
+    MmrDiverse
+}
+
+pub fn SearchRecipe.as_str(r: SearchRecipe) -> str {
+    match r {
+        .Default => "default"
+        .FocalProximity => "focal_proximity"
+        .EpisodeCorroborated => "episode_corroborated"
+        .MmrDiverse => "mmr_diverse"
+    }
+}
+
+/// Request specification for querying and/or packing knowledge from the engine.
+pub struct QueryRequest {
+    pub query: str
+    pub context_tags: Vec<str>
+    pub kind_filter: Vec<agent_wiki.model.NodeKind>
+    pub temporal: agent_wiki.model.TemporalQuery
+    pub routing_mode: agent_wiki.model.RoutingMode
+    pub include_candidates: bool
+    pub project_scope: Option<str>
+    pub project_scope_mode: ProjectScopeMode
+    pub show_expired: bool
+    pub criteria: Option<RetrievalCriteria>
+    pub agent_id: Option<str>
+    pub metadata_filter: Option<MetadataFilter>
+    pub max_per_source: Option<u64>
+    pub feedback_influence: f64
+    pub focus_node: Option<agent_wiki.model.NodeId>
+    pub recipe: SearchRecipe
+    pub signal_weights: Option<SignalEdgeWeights>
+    pub show_forgotten: bool
+    pub score_threshold: Option<f64>
+    pub top_k: u64
+}
+
+pub fn QueryRequest.current(query: str, now: agent_wiki.model.Timestamp) -> QueryRequest {
+    QueryRequest {
+        query: query.clone(),
+        context_tags: [],
+        kind_filter: [],
+        temporal: .Current(now),
+        routing_mode: .Exploit,
+        include_candidates: false,
+        project_scope: .None,
+        project_scope_mode: .HardIsolate,
+        show_expired: false,
+        criteria: .None,
+        agent_id: .None,
+        metadata_filter: .None,
+        max_per_source: .None,
+        feedback_influence: 1.0,
+        focus_node: .None,
+        recipe: .Default,
+        signal_weights: .None,
+        show_forgotten: false,
+        score_threshold: .None,
+        top_k: 12,
+    }
+}
+
+pub fn QueryRequest.with_tags(move r: QueryRequest, move tags: Vec<str>) -> QueryRequest {
+    QueryRequest { context_tags: tags, ..r }
+}
+
+pub fn QueryRequest.with_kinds(move r: QueryRequest, move kinds: Vec<agent_wiki.model.NodeKind>) -> QueryRequest {
+    QueryRequest { kind_filter: kinds, ..r }
+}
+
+pub fn QueryRequest.with_temporal(move r: QueryRequest, temporal: agent_wiki.model.TemporalQuery) -> QueryRequest {
+    QueryRequest { temporal, ..r }
+}
+
+pub fn QueryRequest.with_routing(move r: QueryRequest, routing_mode: agent_wiki.model.RoutingMode) -> QueryRequest {
+    QueryRequest { routing_mode, ..r }
+}
+
+pub fn QueryRequest.with_top_k(move r: QueryRequest, top_k: u64) -> QueryRequest {
+    QueryRequest { top_k, ..r }
+}
+
+pub fn QueryRequest.with_agent_id(move r: QueryRequest, aid: str) -> QueryRequest {
+    let clean = std.text.ascii_lower_str(aid.trim())
+    let a: Option<str> = if clean.is_empty() { .None } else { .Some(clean) }
+    QueryRequest { agent_id: a, ..r }
+}
+
+pub fn QueryRequest.with_project_scope(move r: QueryRequest, proj: str) -> QueryRequest {
+    let p = std.text.ascii_lower_str(proj.trim())
+    let s: Option<str> = if p.is_empty() || p == "global" { .None } else { .Some(p) }
+    QueryRequest { project_scope: s, ..r }
+}
+
+pub fn QueryRequest.with_focus_node(move r: QueryRequest, focus: agent_wiki.model.NodeId) -> QueryRequest {
+    QueryRequest { focus_node: .Some(focus), ..r }
+}
+
+pub fn QueryRequest.with_recipe(move r: QueryRequest, recipe: SearchRecipe) -> QueryRequest {
+    QueryRequest { recipe, ..r }
+}
+
+pub fn QueryRequest.with_include_candidates(move r: QueryRequest) -> QueryRequest {
+    QueryRequest { include_candidates: true, ..r }
+}
+
+pub struct ScoredNode {
+    pub node_id: agent_wiki.model.NodeId
+    pub kind: agent_wiki.model.NodeKind
+    pub score: f64
+    pub lexical_score: f64
+    pub ppr_score: f64
+    pub actr_score: f64
+    pub belief_score: f64
+    pub bandit_score: f64
+    pub pitfall_warnings: Vec<str>
+}
+
+pub struct RetrievalResult {
+    pub ranked: Vec<ScoredNode>
+    pub conflict_alerts: Vec<agent_wiki.graph.ConflictAlert>
+    pub confidence: f64
+    pub abstained: bool
+}
+
+/// Unified 5-Stage Cognitive-Spectral Retrieval Engine.
+///
+/// Architectural upgrade over `agent_wiki_rs`:
+/// - Uses reusable flat dense-slot scratchpad arrays (`slot_seed`, `slot_ppr`, `slot_mark`)
+///   so `search()` creates **ZERO `BTreeMap` / `BTreeSet` / `HashMap` allocations** for seed
+///   merging, candidate union, pitfall activation check, or procedural intent detection!
+/// - Enforces unified RBAC (`store.can_agent_read`) covering both per-node ACLs and `TeamRegistry`.
+pub struct RetrievalEngine {
+    pub weights: RetrievalWeights
+    pub lexical: LexicalIndex
+    pub semantic: LocalSemanticIndex
+    pub graph_cache: HypergraphCache
+    // Reusable dense-slot scratchpads indexed by `nid.slot()` (O(touched) cleanup!).
+    slot_seed: Vec<SeedSignals>
+    slot_has_seed: Vec<bool>
+    slot_ppr: Vec<f64>
+    slot_in_cand: Vec<bool>
+    slot_activated: Vec<bool>
+    touched_slots: Vec<u64>
+    seed_slots_buf: Vec<u64>
+    ppr_seeds_buf: Vec<PprHit>
+}
+
+pub fn RetrievalEngine.new(weights: RetrievalWeights) -> RetrievalEngine {
+    RetrievalEngine {
+        weights,
+        lexical: LexicalIndex.new(),
+        semantic: LocalSemanticIndex.new(),
+        graph_cache: HypergraphCache.new(),
+        slot_seed: [],
+        slot_has_seed: [],
+        slot_ppr: [],
+        slot_in_cand: [],
+        slot_activated: [],
+        touched_slots: Vec.with_capacity(160),
+        seed_slots_buf: Vec.with_capacity(128),
+        ppr_seeds_buf: Vec.with_capacity(128),
+    }
+}
+
+pub fn RetrievalEngine.default_new() -> RetrievalEngine {
+    RetrievalEngine.new(RetrievalWeights.default_new())
+}
+
+priv fn RetrievalEngine.ensure_scratch(mut eng: RetrievalEngine, n: u64) {
+    while eng.slot_seed.len() < n { eng.slot_seed.push(SeedSignals.zero()) }
+    while eng.slot_has_seed.len() < n { eng.slot_has_seed.push(false) }
+    while eng.slot_ppr.len() < n { eng.slot_ppr.push(0.0) }
+    while eng.slot_in_cand.len() < n { eng.slot_in_cand.push(false) }
+    while eng.slot_activated.len() < n { eng.slot_activated.push(false) }
+}
+
+/// Runs the full 5-stage Cognitive-Spectral Retrieval Pipeline.
+pub fn RetrievalEngine.search(
+    mut eng: RetrievalEngine,
+    store: agent_wiki.graph.HypergraphStore,
+    req: QueryRequest,
+) -> RetrievalResult {
+    let n = store.node_count()
+    if n == 0 {
+        return RetrievalResult { ranked: [], conflict_alerts: [], confidence: 0.0, abstained: true }
+    }
+    eng.ensure_scratch(n)
+    eng.lexical.sync(store)
+
+    let ont_expansions = if store.ontology.is_empty() {
+        []
+    } else {
+        store.ontology.expand_query_terms(req.query)
+    }
+    let effective_query = if ont_expansions.is_empty() {
+        req.query.clone()
+    } else {
+        let joined = std.text.join(ont_expansions, " ")
+        "${req.query} $joined"
+    }
+
+    // Stage 1: Zero-allocation O(touched) inverted BM25+/trigram/RRF seeding.
+    let raw_hits = eng.lexical.score_query_fast(store, effective_query, req.context_tags, .None)
+
+    let touched = std.mem.take(mut eng.touched_slots)
+    touched.clear()
+    let seed_slots = std.mem.take(mut eng.seed_slots_buf)
+    seed_slots.clear()
+    let max_lex_cov: f64 = 0.0
+
+    for h in raw_hits {
+        let sl = h.node_id.slot()
+        eng.slot_seed[sl] = h.signals
+        eng.slot_has_seed[sl] = true
+        if !eng.slot_in_cand[sl] {
+            eng.slot_in_cand[sl] = true
+            touched.push(sl)
+        }
+        seed_slots.push(sl)
+        if h.signals.term_coverage > max_lex_cov { max_lex_cov = h.signals.term_coverage }
+    }
+
+    // Stage 1B: Adaptive ColBERT-MaxSim Local PPMI Semantic Channel (AVX2 SIMD!).
+    let run_local_sem = n <= 1200 || (n <= 2500 && max_lex_cov < 0.35)
+    if run_local_sem {
+        eng.semantic.sync(store)
+        let q_text = if req.context_tags.is_empty() {
+            req.query.clone()
+        } else {
+            let tj = std.text.join(req.context_tags, " ")
+            "${req.query} $tj"
+        }
+        let sem_hits = eng.semantic.score_maxsim(q_text, 0.26)
+        if sem_hits.len() > 24 {
+            sem_hits.sort_by { a, b =>
+                if b.score > a.score { .Greater }
+                else if b.score < a.score { .Less }
+                else if a.node_id.raw < b.node_id.raw { .Less }
+                else if a.node_id.raw > b.node_id.raw { .Greater }
+                else { .Equal }
+            }
+            sem_hits.truncate(24)
+        }
+        for sh in sem_hits {
+            let sl = sh.node_id.slot()
+            let cur = eng.slot_seed[sl]
+            let new_dense = std.f64.max(cur.dense, sh.score)
+            let sem_boost = if cur.bm25 < 0.10 && max_lex_cov < 0.35 {
+                std.f64.clamp(sh.score * 0.88, 0.0, 0.90)
+            } else {
+                std.f64.clamp(0.76 * cur.fused + 0.24 * sh.score, 0.0, 1.0)
+            }
+            eng.slot_seed[sl] = SeedSignals {
+                dense: new_dense,
+                fused: std.f64.max(cur.fused, sem_boost),
+                ..cur
+            }
+            if !eng.slot_has_seed[sl] {
+                eng.slot_has_seed[sl] = true
+                seed_slots.push(sl)
+            }
+            if !eng.slot_in_cand[sl] {
+                eng.slot_in_cand[sl] = true
+                touched.push(sl)
+            }
+        }
+    } else if max_lex_cov < 0.25 {
+        // High-scale (>2.5K..25K+) zero-overlap synonym fallback.
+        let onto_syns = if store.ontology.is_empty() { [] } else { store.ontology.expand_query_terms(effective_query) }
+        let syn_cov: f64 = 0.0
+        let syns: Vec<str> = []
+        if onto_syns.is_empty() {
+            let (dev_s, mt, tt) = expand_dev_synonym_terms_with_coverage(effective_query)
+            syn_cov = if tt == 0 { 0.0 } else { mt.to_f64() / tt.to_f64() }
+            syns = move dev_s
+        } else {
+            syn_cov = 0.85
+            syns = move onto_syns
+        }
+        if !syns.is_empty() && syn_cov >= 0.45 {
+            let syn_query = std.text.join(syns, " ")
+            let syn_hits = eng.lexical.score_query_fast(store, syn_query, req.context_tags, .None)
+            let cov_scale = std.f64.sqrt(syn_cov)
+            for sh in syn_hits {
+                if sh.signals.fused >= 0.22 {
+                    let sl = sh.node_id.slot()
+                    let scaled = std.f64.clamp(sh.signals.fused * 0.80 * cov_scale, 0.0, 0.85)
+                    let cur = eng.slot_seed[sl]
+                    eng.slot_seed[sl] = SeedSignals {
+                        dense: std.f64.max(cur.dense, scaled),
+                        fused: std.f64.max(cur.fused, scaled),
+                        ..cur
+                    }
+                    if !eng.slot_has_seed[sl] {
+                        eng.slot_has_seed[sl] = true
+                        seed_slots.push(sl)
+                    }
+                    if !eng.slot_in_cand[sl] {
+                        eng.slot_in_cand[sl] = true
+                        touched.push(sl)
+                    }
+                }
+            }
+        }
+    }
+
+    // Build compact seed Vec for Stage 2 Heat Kernel Diffusion (reusing `ppr_seeds_buf`!).
+    let ppr_seeds = std.mem.take(mut eng.ppr_seeds_buf)
+    ppr_seeds.clear()
+    for sl in seed_slots {
+        ppr_seeds.push(PprHit { node_id: agent_wiki.model.NodeId.new(sl + 1), score: eng.slot_seed[sl].fused })
+    }
+
+    let ppr_cfg = HypergraphPprConfig { feedback_influence: req.feedback_influence, ..eng.weights.ppr }
+    if req.signal_weights is .Some(sw) {
+        if sw.is_neutral() {
+            let top_s = ppr_seeds.clone()
+            top_s.sort_by { a, b =>
+                if b.score > a.score { .Greater } else if b.score < a.score { .Less } else { .Equal }
+            }
+            let sids: Vec<agent_wiki.model.NodeId> = []
+            let lim = if top_s.len() > 8 { 8 } else { top_s.len() }
+            for i in 0..lim { sids.push(top_s[i].node_id) }
+            ppr_cfg = HypergraphPprConfig { signal_weights: SignalEdgeWeights.for_store_seeds(store, sids, req.query), ..ppr_cfg }
+        } else {
+            ppr_cfg = HypergraphPprConfig { signal_weights: sw, ..ppr_cfg }
+        }
+    }
+
+    // Stage 2: Sparse-frontier Conjunctive Heat Kernel Hypergraph Diffusion!
+    let ppr_hits = run_hypergraph_diffusion_cached(store, mut eng.graph_cache, ppr_seeds, req.temporal, ppr_cfg)
+    for ph in ppr_hits {
+        let sl = ph.node_id.slot()
+        eng.slot_ppr[sl] = ph.score
+        if !eng.slot_in_cand[sl] {
+            eng.slot_in_cand[sl] = true
+            touched.push(sl)
+        }
+    }
+
+    // Mark activated context slots (`seed >= 0.25 || ppr >= 0.30`) in O(touched)!
+    let has_proc_cand = false
+    for sl in touched {
+        if eng.slot_seed[sl].fused >= 0.25 || eng.slot_ppr[sl] >= 0.30 {
+            eng.slot_activated[sl] = true
+        }
+        if store.nodes[sl].kind.is_procedural() { has_proc_cand = true }
+    }
+
+    let ref_time = req.temporal.reference_time()
+    let procedural_only = !req.kind_filter.is_empty()
+    if procedural_only {
+        for k in req.kind_filter { if !k.is_procedural() { procedural_only = false; break } }
+    }
+    let procedural_intent = detect_procedural_intent(store, req.query, eng.slot_seed, eng.slot_ppr, touched, has_proc_cand)
+
+    // Calibrate grounding confidence over seeds BEFORE O(touched) cleanup!
+    let max_seed_grounding: f64 = 0.0
+    for sl in seed_slots {
+        let sig = eng.slot_seed[sl]
+        let lex_s = if sig.raw_bm25 >= 2.2 {
+            std.f64.min(0.55 * sig.term_coverage + 0.45 * std.f64.min(sig.raw_bm25 / 8.0, 1.0), 1.0)
+        } else {
+            0.35 * sig.term_coverage
+        }
+        let d_s = if sig.dense >= 0.30 { sig.dense } else { 0.0 }
+        let t_s = if sig.trigram >= 0.38 { sig.trigram } else { 0.0 }
+        let g = std.f64.max(lex_s, std.f64.max(d_s, t_s))
+        if g > max_seed_grounding { max_seed_grounding = g }
+    }
+
+    // Stages 3-5: ACT-R + Subjective Logic + Bandit Expected Utility + Pitfall gating.
+    let scored: Vec<ScoredNode> = Vec.with_capacity(touched.len())
+    let w = eng.weights
+    let base_norm = std.f64.max(w.w_lexical + w.w_ppr + w.w_actr + w.w_belief, 1.0e-9)
+    let is_current = req.temporal is .Current(_)
+
+    for sl in touched {
+        let node = store.nodes[sl]
+        let nid = node.id
+        let status_ok = match req.temporal {
+            .Current(_) => node.status == .Active || (req.include_candidates && node.status == .Candidate)
+            .PointInTime { .. } => !(node.status is .Disputed | .Archived) && (node.status != .Candidate || req.include_candidates)
+            .AllHistory => true
+        }
+        let expired_opt_in = req.show_expired && is_current && (node.expires_at is .Some(_))
+            && node.is_expired_at(ref_time) && (node.status is .Active | .Archived)
+        if !expired_opt_in && (!status_ok || !node.temporal.matches(req.temporal)) { continue }
+        if !req.show_expired && is_current && node.is_expired_at(ref_time) { continue }
+        if !req.show_forgotten && is_current && node.is_forgotten_at(ref_time) { continue }
+        if !store.can_agent_read(nid, req.agent_id) { continue }
+
+        let soft_proj_mult: f64 = 1.0
+        if req.project_scope is .Some(ap) && node.project_scope is .Some(np) {
+            if np != ap {
+                match req.project_scope_mode {
+                    .HardIsolate => continue
+                    .SoftPenalty(mult) => soft_proj_mult = std.f64.clamp(mult, 0.05, 1.0)
+                }
+            }
+        }
+        if !req.kind_filter.is_empty() && !req.kind_filter.contains(node.kind) { continue }
+        if node.kind == .Episode && req.kind_filter.is_empty() { continue }
+        if node.tags.contains("__nodeset__") { continue }
+        if req.metadata_filter is .Some(flt) {
+            if !flt.matches(node) { continue }
+        }
+
+        let lex = eng.slot_seed[sl].fused
+        let ppr = eng.slot_ppr[sl]
+        if lex <= 1.0e-5 && ppr <= 1.0e-5 { continue }
+
+        let actr = node.cognitive_activation(ref_time)
+        let belief = node.opinion.projected_probability()
+        let base_score = (w.w_lexical * lex + w.w_ppr * ppr + w.w_actr * actr + w.w_belief * belief) / base_norm
+        let rel_mass = std.f64.clamp(std.f64.sqrt(std.f64.max(lex, ppr)), 0.05, 1.0)
+        base_score *= 0.30 + 0.70 * rel_mass
+
+        if procedural_intent {
+            match node.kind {
+                .Workflow => { if node.status == .Active { base_score *= 1.45 } }
+                .Skill => base_score *= if ppr > 0.20 { 1.65 } else { 1.25 }
+                .WikiPage => base_score *= if ppr > 0.25 { 1.32 } else { 1.12 }
+                .Fact | .Entity => {
+                    if has_proc_cand && lex > 0.55 && store.incident_degree(nid) > 0 {
+                        base_score *= 0.70
+                    }
+                }
+                _ => ()
+            }
+        } else if node.kind == .Workflow && node.status == .Active {
+            base_score *= 1.06
+        }
+
+        let bandit_score: f64 = 1.0
+        let pitfall_warnings: Vec<str> = []
+        if node.kind.is_procedural() {
+            bandit_score = node.bandit.routing_score(req.context_tags, req.routing_mode, nid.raw)
+            if procedural_only {
+                let rel_term = std.f64.pow(std.f64.clamp(base_score, 1.0e-4, 1.0), 0.42)
+                let util_term = std.f64.pow(std.f64.clamp(bandit_score, 0.02, 1.0), std.f64.clamp(w.w_bandit, 0.8, 3.0))
+                base_score = rel_term * util_term
+            } else if node.bandit.trials > 0 {
+                let util_factor = std.f64.clamp(0.08 + 1.35 * std.f64.pow(bandit_score, 1.45), 0.08, 1.45)
+                base_score *= util_factor
+            }
+            let pfs = store.pitfalls_of(nid)
+            for pf_id in pfs {
+                if store.has_node(pf_id) && eng.slot_activated[pf_id.slot()] {
+                    base_score *= 1.0 - std.f64.clamp(w.pitfall_penalty, 0.0, 0.90)
+                    pitfall_warnings.push("Pitfall (${pf_id.label()}): ${store.nodes[pf_id.slot()].content.digest}")
+                }
+            }
+        }
+
+        if soft_proj_mult < 1.0 { base_score *= soft_proj_mult }
+        if req.criteria is .Some(crit) {
+            if !crit.is_empty() {
+                let cs = crit.evaluate(node, ref_time)
+                let alpha = std.f64.clamp(crit.blend_alpha, 0.0, 1.0)
+                base_score *= (1.0 - alpha) + alpha * (0.5 + cs)
+            }
+        }
+
+        scored.push(ScoredNode {
+            node_id: nid,
+            kind: node.kind,
+            score: base_score,
+            lexical_score: lex,
+            ppr_score: ppr,
+            actr_score: actr,
+            belief_score: belief,
+            bandit_score,
+            pitfall_warnings,
+        })
+    }
+
+    // O(touched) dense scratchpad cleanup!
+    for sl in touched {
+        eng.slot_seed[sl] = SeedSignals.zero()
+        eng.slot_has_seed[sl] = false
+        eng.slot_ppr[sl] = 0.0
+        eng.slot_in_cand[sl] = false
+        eng.slot_activated[sl] = false
+    }
+    eng.touched_slots = move touched
+    eng.seed_slots_buf = move seed_slots
+    eng.ppr_seeds_buf = move ppr_seeds
+
+    sort_scored_desc(mut scored)
+
+    if !procedural_only && scored.len() >= 2 {
+        apply_single_speaker_ownership_boost(store, req.query, mut scored)
+        sort_scored_desc(mut scored)
+    }
+
+    // Stage 3C: FocalProximity / EpisodeCorroborated / MmrDiverse recipes.
+    if req.focus_node is .Some(focus_id) {
+        let dists = bfs_hop_distances(store, focus_id, req.temporal, 4)
+        let strong = req.recipe == .FocalProximity
+        for i in 0..scored.len() {
+            let nid = scored[i].node_id
+            let mult = if dists.lookup(nid.raw) is .Some(d) {
+                if d == 0 {
+                    if scored[i].lexical_score >= 0.05 {
+                        if strong { 1.15 } else { 1.08 }
+                    } else if strong { 0.45 } else { 0.72 }
+                } else {
+                    let prox = 1.0 / d.to_f64()
+                    if strong { 0.45 + 1.20 * prox } else { 0.72 + 0.68 * prox }
+                }
+            } else if strong { 0.40 } else { 0.70 }
+            scored[i].score *= mult
+        }
+        sort_scored_desc(mut scored)
+    }
+
+    if req.recipe == .MmrDiverse && scored.len() > 2 {
+        apply_mmr_rerank(eng.lexical, mut scored, req.top_k, 0.68)
+    }
+
+    if req.score_threshold is .Some(thresh) {
+        let keep: Vec<ScoredNode> = []
+        for i in 0..scored.len() {
+            if scored[i].score >= thresh {
+                let s = scored[i]
+                keep.push(ScoredNode {
+                    node_id: s.node_id,
+                    kind: s.kind,
+                    score: s.score,
+                    lexical_score: s.lexical_score,
+                    ppr_score: s.ppr_score,
+                    actr_score: s.actr_score,
+                    belief_score: s.belief_score,
+                    bandit_score: s.bandit_score,
+                    pitfall_warnings: s.pitfall_warnings.clone(),
+                })
+            }
+        }
+        scored = move keep
+    }
+
+    if scored.len() > req.top_k { scored.truncate(req.top_k) }
+
+    // O(1) slot-indexed conflict check ONLY on strongly matched top facts.
+    let top1_score = if scored.is_empty() { 0.0 } else { scored[0].score }
+    let conflict_alerts: Vec<agent_wiki.graph.ConflictAlert> = []
+    if req.temporal is .Current(now) {
+        let seen_slots: Set<str> = Set.new()
+        for item in scored {
+            if item.score < 0.55 * top1_score || item.lexical_score < 0.25 { continue }
+            let .Some(node) = store.node_view(item.node_id) else { continue }
+            let .Some(claim) = node.claim_key else { continue }
+            let slot = claim.slot_id()
+            if !seen_slots.insert(slot.clone()) { continue }
+            let peers_raw = store.facts_in_slot(slot)
+            let peers: Vec<agent_wiki.model.NodeId> = []
+            for pid in peers_raw {
+                if store.node_view(pid) is .Some(p) {
+                    if p.status == .Active && p.temporal.is_valid_at(now) && p.temporal.tx_to is .None {
+                        peers.push(pid)
+                    }
+                }
+            }
+            for i in 0..peers.len() {
+                for j in (i + 1)..peers.len() {
+                    if store.node_view(peers[i]) is .Some(a) && store.node_view(peers[j]) is .Some(b) {
+                        if a.claim_key is .Some(ca) && b.claim_key is .Some(cb) {
+                            if ca.conflicts_with(cb) {
+                                conflict_alerts.push(agent_wiki.graph.ConflictAlert {
+                                    slot_id: slot.clone(),
+                                    existing_node: a.id,
+                                    incoming_node: b.id,
+                                    conflict_score: a.opinion.opposition_conflict(b.opinion),
+                                    summary: "$slot: '${ca.value}' vs '${cb.value}'",
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let confidence = std.f64.clamp(0.50 * top1_score + 0.50 * max_seed_grounding, 0.0, 1.0)
+    let abstained = scored.is_empty() || max_seed_grounding < 0.28 || top1_score < 0.16
+    RetrievalResult { ranked: scored, conflict_alerts, confidence, abstained }
+}
+
+pub fn RetrievalEngine.pack(
+    mut eng: RetrievalEngine,
+    store: agent_wiki.graph.HypergraphStore,
+    req: QueryRequest,
+    packer_cfg: PackerConfig,
+) -> ContextPacket {
+    let pool_k = if req.top_k < 32 { 32 } else { req.top_k }
+    let pool_req = QueryRequest { top_k: pool_k, ..req.clone() }
+    let res = eng.search(store, pool_req)
+    pack_context_for_agent(store, eng.lexical, res, packer_cfg, req.agent_id)
+}
+
+priv fn sort_scored_desc(mut scored: Vec<ScoredNode>) {
+    scored.sort_by { a, b =>
+        if b.score > a.score { .Greater }
+        else if b.score < a.score { .Less }
+        else if a.node_id.raw < b.node_id.raw { .Less }
+        else if a.node_id.raw > b.node_id.raw { .Greater }
+        else { .Equal }
+    }
+}
+
+priv fn detect_procedural_intent(
+    store: agent_wiki.graph.HypergraphStore,
+    query: str,
+    slot_seed: Vec<SeedSignals>,
+    slot_ppr: Vec<f64>,
+    touched: Vec<u64>,
+    has_proc_cand: bool,
+) -> bool {
+    if has_proc_cand {
+        let proc_trig = false
+        let max_proc_lex: f64 = 0.0
+        let max_fact_lex: f64 = 0.0
+        for sl in touched {
+            let n = store.nodes[sl]
+            let sig = slot_seed[sl]
+            if n.kind.is_procedural() {
+                if sig.trigger_hit > 0.0 { proc_trig = true }
+                if sig.fused > max_proc_lex { max_proc_lex = sig.fused }
+                if slot_ppr[sl] >= 0.28 && n.status == .Active { proc_trig = true }
+            } else if sig.fused > max_fact_lex {
+                max_fact_lex = sig.fused
+            }
+        }
+        if proc_trig || (max_proc_lex >= 0.45 && max_proc_lex >= 0.72 * max_fact_lex) {
+            return true
+        }
+    }
+
+    // Structural UPPER_SNAKE diagnostic code detection.
+    let qn = query.len()
+    let i: u64 = 0
+    while i < qn {
+        while i < qn && std.text.is_ascii_space(query.byte(i)) { i += 1 }
+        let start = i
+        while i < qn && !std.text.is_ascii_space(query.byte(i)) { i += 1 }
+        let s = start
+        let e = i
+        while s < e && !std.text.is_ascii_alnum(query.byte(s)) && query.byte(s) != '_' { s += 1 }
+        while e > s && !std.text.is_ascii_alnum(query.byte(e - 1)) && query.byte(e - 1) != '_' { e -= 1 }
+        if e - s >= 4 {
+            let has_us = false
+            let has_up = false
+            let all_ok = true
+            for k in s..e {
+                let b = query.byte(k)
+                if b == '_' { has_us = true }
+                else if std.text.is_ascii_upper(b) { has_up = true }
+                else if !std.text.is_ascii_digit(b) { all_ok = false; break }
+            }
+            if has_us && has_up && all_ok { return true }
+        }
+    }
+
+    let words = tokenize_raw_words(query)
+    for k in 0..words.len() {
+        let w = words[k]
+        if w == "fix" || w == "debug" || w == "troubleshoot" || w == "deploy"
+            || w == "migrate" || w == "procedure" || w == "runbook" || w == "playbook"
+            || w == "workflow" || w == "guide"
+        {
+            return true
+        }
+        if k + 1 < words.len() {
+            let nxt = words[k + 1]
+            if w == "how" && (nxt == "to" || nxt == "do" || nxt == "can" || nxt == "should" || nxt == "would") {
+                return true
+            }
+            if w == "steps" && nxt == "to" { return true }
+        }
+    }
+    false
+}
+
+priv fn apply_single_speaker_ownership_boost(
+    store: agent_wiki.graph.HypergraphStore,
+    query: str,
+    mut scored: Vec<ScoredNode>,
+) {
+    let pool_n = if scored.len() > 40 { 40 } else { scored.len() }
+    let speakers: Vec<str> = []
+    for i in 0..pool_n {
+        if store.node_view(scored[i].node_id) is .Some(n) {
+            if extract_turn_speaker(n.title) is .Some(spk) {
+                if !speakers.contains(spk) { speakers.push(move spk) }
+            }
+        }
+    }
+    if speakers.len() < 2 { return }
+
+    let q_words = tokenize_raw_words(query)
+    let clean_q: Vec<str> = []
+    for w in q_words {
+        if w.ends_with("'s") && w.len() > 2 {
+            let p: view str = w[0..(w.len() - 2)]
+            clean_q.push(std.text.Builder.from_str(p).finish())
+        } else {
+            clean_q.push(w.clone())
+        }
+    }
+
+    let mentioned: Vec<str> = []
+    for spk in speakers {
+        if clean_q.contains(spk) { mentioned.push(spk.clone()) }
+    }
+    if mentioned.len() != 1 { return }
+    let target = mentioned[0]
+
+    for i in 0..pool_n {
+        let .Some(n) = store.node_view(scored[i].node_id) else { continue }
+        let .Some(turn_spk) = extract_turn_speaker(n.title) else { continue }
+        if turn_spk == target {
+            scored[i].score *= 1.07
+        } else {
+            let body_l = std.text.ascii_lower_str(n.content.full)
+            let mentions = has_whole_word(body_l, target)
+            let vocative = mentions && (
+                body_l.contains(", $target")
+                || body_l.contains("hey $target")
+                || body_l.contains("hi $target")
+                || body_l.contains("thanks $target")
+                || body_l.starts_with("$target!")
+                || body_l.starts_with("$target,")
+            )
+            if !mentions || vocative { scored[i].score *= 0.94 }
+        }
+    }
+}
+
+pub fn extract_turn_speaker(title: str) -> Option<str> {
+    let .Ok(pos) = try title.find(" (t=") else { return .None }
+    if !title.ends_with(")") { return .None }
+    let pref: view str = title[0..pos]
+    let spk = std.text.ascii_lower_str(std.text.Builder.from_str(pref).finish().trim())
+    if spk.len() < 2
+        || spk == "user" || spk == "assistant" || spk == "system" || spk == "tool"
+        || spk == "human" || spk == "agent" || spk == "bot" || spk == "ai"
+    {
+        return .None
+    }
+    .Some(spk)
+}
+
+priv fn bfs_hop_distances(
+    store: agent_wiki.graph.HypergraphStore,
+    focus_id: agent_wiki.model.NodeId,
+    temporal: agent_wiki.model.TemporalQuery,
+    max_hops: u64,
+) -> Map<u64, u64> {
+    let dists: Map<u64, u64> = Map.new()
+    if !store.has_node(focus_id) { return dists }
+    dists.insert(focus_id.raw, 0)
+    let qn: Vec<agent_wiki.model.NodeId> = [focus_id]
+    let qd: Vec<u64> = [0]
+    let head: u64 = 0
+    while head < qn.len() {
+        let cur = qn[head]
+        let d = qd[head]
+        head += 1
+        if d >= max_hops { continue }
+        let .Some(inc) = store.incident_edges_view(cur) else { continue }
+        for ei in 0..inc.len() {
+            let .Some(e) = store.edge_view(inc[ei]) else { continue }
+            if !e.temporal.matches(temporal) { continue }
+            for p in e.participants {
+                if p.node != cur && !dists.contains(p.node.raw) {
+                    dists.insert(p.node.raw, d + 1)
+                    qn.push(p.node)
+                    qd.push(d + 1)
+                }
+            }
+        }
+    }
+    dists
+}
+
+priv fn apply_mmr_rerank(lexical: LexicalIndex, mut scored: Vec<ScoredNode>, top_k: u64, lambda: f64) {
+    let pool_len = top_k * 3
+    if pool_len < 16 { pool_len = 16 }
+    if pool_len > scored.len() { pool_len = scored.len() }
+    let max_score: f64 = 1.0e-9
+    for i in 0..pool_len { if scored[i].score > max_score { max_score = scored[i].score } }
+
+    let used: Vec<bool> = Vec.filled(pool_len, false)
+    let order: Vec<u64> = Vec.with_capacity(pool_len)
+    let target_k = if top_k < pool_len { top_k } else { pool_len }
+
+    while order.len() < target_k {
+        let best_i = pool_len
+        let best_mmr: f64 = -1.0e30
+        for i in 0..pool_len {
+            if used[i] { continue }
+            let rel = std.f64.clamp(scored[i].score / max_score, 0.0, 1.0)
+            let max_sim: f64 = 0.0
+            if lexical.node_trigram_range(scored[i].node_id) is .Some((sa, la)) {
+                for si in order {
+                    if lexical.node_trigram_range(scored[si].node_id) is .Some((sb, lb)) {
+                        let sim = trigram_arena_cosine(lexical.trigram_arena, sa, la, sb, lb)
+                        if sim > max_sim { max_sim = sim }
+                    }
+                }
+            }
+            let mmr = lambda * rel - (1.0 - lambda) * max_sim
+            if mmr > best_mmr {
+                best_mmr = mmr
+                best_i = i
+            }
+        }
+        if best_i == pool_len { break }
+        used[best_i] = true
+        order.push(best_i)
+    }
+    for i in 0..pool_len { if !used[i] { order.push(i) } }
+
+    let reordered: Vec<ScoredNode> = Vec.with_capacity(scored.len())
+    for idx in order {
+        let s = scored[idx]
+        reordered.push(ScoredNode {
+            node_id: s.node_id,
+            kind: s.kind,
+            score: s.score,
+            lexical_score: s.lexical_score,
+            ppr_score: s.ppr_score,
+            actr_score: s.actr_score,
+            belief_score: s.belief_score,
+            bandit_score: s.bandit_score,
+            pitfall_warnings: s.pitfall_warnings.clone(),
+        })
+    }
+    for i in pool_len..scored.len() {
+        let s = scored[i]
+        reordered.push(ScoredNode {
+            node_id: s.node_id,
+            kind: s.kind,
+            score: s.score,
+            lexical_score: s.lexical_score,
+            ppr_score: s.ppr_score,
+            actr_score: s.actr_score,
+            belief_score: s.belief_score,
+            bandit_score: s.bandit_score,
+            pitfall_warnings: s.pitfall_warnings.clone(),
+        })
+    }
+    scored = move reordered
+}
+
+test "full 5-stage retrieval and celf submodular packer with cross-turn dedup" {
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let eng = RetrievalEngine.default_new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let id_a = store.insert_raw_node(
+        agent_wiki.model.NodeDraft.new(
+            .WikiPage,
+            "WAL Crash Recovery Protocol",
+            "Write-Ahead Log (WAL) guarantees crash-safe atomic durability by appending CRC32-checksummed JSONL frames before acknowledging writes. On recovery, truncated tail lines are skipped cleanly and valid frames are replayed idempotently into the hypergraph snapshot so state never corrupts across power loss or process restarts.",
+            now,
+        ).with_digest("WAL crash recovery checksum protocol"),
+    )
+    let id_b = store.insert_raw_node(
+        agent_wiki.model.NodeDraft.new(
+            .Skill,
+            "WAL Compaction Runbook",
+            "Compaction folds all replayed WAL frames into a fresh v7 atomic snapshot using a temporary staging file and atomic rename, then truncates the WAL journal back to zero bytes while preserving pinned core memory blocks, ontology rules, and chained evolution ledger hashes.",
+            now,
+        ).with_digest("WAL compaction runbook steps"),
+    )
+    let res = eng.search(store, QueryRequest.current("WAL crash recovery compaction", now))
+    assert !res.abstained && res.ranked.len() == 2
+    let cfg = PackerConfig.with_budget(400)
+    let win = SessionContextWindow.new("sess-1")
+    win.dedup_turns = 2
+    let p1 = pack_context_dedup(store, eng.lexical, res, cfg, .None, mut win)
+    assert p1.tokens_saved_by_dedup == 0 && p1.total_tokens >= 60
+    let p2 = pack_context_dedup(store, eng.lexical, res, cfg, .None, mut win)
+    assert p2.tokens_saved_by_dedup > 0 && p2.total_tokens * 2 <= p1.total_tokens
+    assert id_a.raw == 1 && id_b.raw == 2
+}

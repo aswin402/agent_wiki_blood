@@ -1,0 +1,293 @@
+namespace agent_wiki.evolve
+
+/// Hyperparameters governing MDL sequential workflow mining.
+@derive(Copy, Eq, Show)
+pub struct MinerConfig {
+    pub min_support: u64
+    pub min_len: u64
+    pub max_len: u64
+    pub min_success_rate: f64
+    pub symbol_bits: f64
+    pub header_bits: f64
+    pub max_candidates_per_pass: u64
+}
+
+pub fn MinerConfig.default_new() -> MinerConfig {
+    MinerConfig {
+        min_support: 3,
+        min_len: 2,
+        max_len: 5,
+        min_success_rate: 0.72,
+        symbol_bits: 6.0,
+        header_bits: 14.0,
+        max_candidates_per_pass: 4,
+    }
+}
+
+pub struct InducedWorkflow {
+    pub node_id: agent_wiki.model.NodeId
+    pub steps: Vec<str>
+    pub support: u64
+    pub success_rate: f64
+    pub mdl_gain_bits: f64
+}
+
+struct PatternStats {
+    steps: Vec<str>
+    successes: u64
+    failures: u64
+    tags: Map<str, u64>
+    linked_nodes: Map<u64, u64>
+    sample_queries: Vec<str>
+}
+
+struct ScoredPattern {
+    steps: Vec<str>
+    support: u64
+    success_rate: f64
+    mdl_gain_bits: f64
+    score: f64
+    tags: Vec<str>
+    linked_nodes: Vec<agent_wiki.model.NodeId>
+    sample_queries: Vec<str>
+}
+
+/// Mines episode histories and stages MDL-optimal `Candidate` `Workflow` nodes in `store`.
+pub fn mine_workflows(
+    mut store: agent_wiki.graph.HypergraphStore,
+    now: agent_wiki.model.Timestamp,
+    cfg: MinerConfig,
+) -> Vec<InducedWorkflow> {
+    if store.episodes.len() < cfg.min_support { return [] }
+
+    let existing_sigs: Set<str> = Set.new()
+    for n in store.nodes {
+        if n.kind == .Workflow && n.status != .Archived && !n.workflow_steps.is_empty() {
+            let norm = normalize_steps(n.workflow_steps)
+            let _ = existing_sigs.insert(std.text.join(norm, "\x1f"))
+        }
+    }
+
+    let pat_to_idx: Map<str, u64> = Map.new()
+    let stats: Vec<PatternStats> = []
+
+    for ep in store.episodes {
+        let norm_seq = normalize_steps(ep.action_sequence)
+        if norm_seq.len() < cfg.min_len { continue }
+        let seen_in_ep: Set<str> = Set.new()
+        let max_l = if cfg.max_len < norm_seq.len() { cfg.max_len } else { norm_seq.len() }
+        for len in cfg.min_len..=max_l {
+            let max_start = norm_seq.len() - len
+            for start in 0..=max_start {
+                let pat: Vec<str> = Vec.with_capacity(len)
+                for k in 0..len { pat.push(norm_seq[start + k].clone()) }
+                let key = std.text.join(pat, "\x1f")
+                if !seen_in_ep.insert(key.clone()) { continue }
+
+                let idx = if pat_to_idx.lookup(key) is .Some(i) {
+                    i
+                } else {
+                    let ni = stats.len()
+                    pat_to_idx.insert(move key, ni)
+                    stats.push(PatternStats {
+                        steps: pat,
+                        successes: 0,
+                        failures: 0,
+                        tags: Map.new(),
+                        linked_nodes: Map.new(),
+                        sample_queries: [],
+                    })
+                    ni
+                }
+
+                match ep.outcome {
+                    .Success => {
+                        stats[idx].successes += 1
+                        for tag in ep.context_tags {
+                            let tl = std.text.ascii_lower_str(tag)
+                            let cur = stats[idx].tags.lookup(tl) ?? 0
+                            stats[idx].tags.insert(move tl, cur + 1)
+                        }
+                        for nid in ep.useful_nodes {
+                            let cur = stats[idx].linked_nodes.lookup(nid.raw) ?? 0
+                            stats[idx].linked_nodes.insert(nid.raw, cur + 1)
+                        }
+                        for pid in ep.invoked_procedures {
+                            let cur = stats[idx].linked_nodes.lookup(pid.raw) ?? 0
+                            stats[idx].linked_nodes.insert(pid.raw, cur + 1)
+                        }
+                        if stats[idx].sample_queries.len() < 3 {
+                            stats[idx].sample_queries.push(ep.query.clone())
+                        }
+                    }
+                    .Partial => ()
+                    .Failure => stats[idx].failures += 1
+                }
+            }
+        }
+    }
+
+    let candidates: Vec<ScoredPattern> = []
+    for i in 0..stats.len() {
+        let st = stats[i]
+        if st.successes < cfg.min_support { continue }
+        let sig = std.text.join(st.steps, "\x1f")
+        if existing_sigs.contains(sig) { continue }
+        let success_rate = (st.successes.to_f64() + 1.0) / ((st.successes + st.failures).to_f64() + 2.0)
+        if success_rate < cfg.min_success_rate { continue }
+        let k = st.steps.len().to_f64()
+        let savings = st.successes.to_f64() * (k - 1.0) * cfg.symbol_bits
+        let def_cost = k * cfg.symbol_bits + cfg.header_bits
+        let mdl_gain = savings - def_cost
+        if mdl_gain <= 0.0 { continue }
+
+        let tpairs: Vec<(str, u64)> = []
+        let tkeys = st.tags.keys_view()
+        let tvals = st.tags.values_view()
+        for ti in 0..tkeys.len() { tpairs.push((tkeys[ti].clone(), tvals[ti])) }
+        tpairs.sort_by { a, b =>
+            if b.1 > a.1 { .Greater } else if b.1 < a.1 { .Less }
+            else if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+        let top_tags: Vec<str> = []
+        let tlim = if tpairs.len() > 5 { 5 } else { tpairs.len() }
+        for ti in 0..tlim { top_tags.push(tpairs[ti].0.clone()) }
+
+        let lpairs: Vec<(u64, u64)> = []
+        let lkeys = st.linked_nodes.keys_view()
+        let lvals = st.linked_nodes.values_view()
+        for li in 0..lkeys.len() { lpairs.push((lkeys[li], lvals[li])) }
+        lpairs.sort_by { a, b =>
+            if b.1 > a.1 { .Greater } else if b.1 < a.1 { .Less }
+            else if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal }
+        }
+        let top_linked: Vec<agent_wiki.model.NodeId> = []
+        let llim = if lpairs.len() > 6 { 6 } else { lpairs.len() }
+        for li in 0..llim { top_linked.push(agent_wiki.model.NodeId.new(lpairs[li].0)) }
+
+        candidates.push(ScoredPattern {
+            steps: st.steps.clone(),
+            support: st.successes,
+            success_rate,
+            mdl_gain_bits: mdl_gain,
+            score: mdl_gain * success_rate,
+            tags: top_tags,
+            linked_nodes: top_linked,
+            sample_queries: st.sample_queries.clone(),
+        })
+    }
+
+    candidates.sort_by { a, b =>
+        if b.score > a.score { .Greater }
+        else if b.score < a.score { .Less }
+        else if b.steps.len() > a.steps.len() { .Greater }
+        else if b.steps.len() < a.steps.len() { .Less }
+        else { .Equal }
+    }
+
+    // Subsumption filter.
+    let selected: Vec<u64> = []
+    for ci in 0..candidates.len() {
+        let subsumed = false
+        for wi in selected {
+            if is_subslice(candidates[ci].steps, candidates[wi].steps) {
+                subsumed = true
+                break
+            }
+        }
+        if !subsumed {
+            selected.push(ci)
+            if selected.len() >= cfg.max_candidates_per_pass { break }
+        }
+    }
+
+    let induced: Vec<InducedWorkflow> = Vec.with_capacity(selected.len())
+    for si in selected {
+        let pat = candidates[si]
+        let joined_steps = std.text.join(pat.steps, " -> ")
+        let title = "Workflow: $joined_steps"
+        let pct = (pat.success_rate * 100.0).to_u64()
+        let digest = "Distilled ${pat.steps.len()}-step workflow (${pat.support}x verified, $pct% success): $joined_steps"
+
+        let bb = std.text.Builder.with_capacity(256)
+        bb.push_str("# $title\n\nInduced via MDL compression (support=${pat.support}, success=$pct%).\n\n## Steps\n")
+        for idx in 0..pat.steps.len() {
+            bb.push_str("${idx + 1}. `${pat.steps[idx]}`\n")
+        }
+        bb.push_str("\n## Trigger Queries\n")
+        for q in pat.sample_queries {
+            bb.push_str("- $q\n")
+        }
+        let body = bb.finish()
+
+        let triggers: Vec<str> = pat.sample_queries.clone()
+        for s in pat.steps { triggers.push(s.clone()) }
+
+        let draft = agent_wiki.model.NodeDraft.new(.Workflow, title, body, now)
+            .with_digest(digest)
+            .with_tags(pat.tags.clone())
+            .with_triggers(move triggers)
+            .with_trust(.CuratedWiki, std.f64.clamp(pat.success_rate, 0.6, 0.95))
+            .with_status(.Candidate)
+            .with_workflow_steps(pat.steps.clone())
+
+        let wf_id = store.insert_raw_node(move draft)
+        let seeds = if pat.support > 4 { 4 } else { pat.support }
+        let sr = pat.success_rate
+        let ptags = pat.tags.clone()
+        let _ = store.with_node_mut(wf_id) { mut node =>
+            for _ in 0..seeds { node.bandit.observe(sr, 0.92, ptags) }
+        }
+
+        if !pat.linked_nodes.is_empty() {
+            let parts: Vec<agent_wiki.model.Participant> = [agent_wiki.model.Participant.new(wf_id, .Procedure)]
+            for nid in pat.linked_nodes {
+                if nid != wf_id && store.has_node(nid) {
+                    let role: agent_wiki.model.ParticipantRole = if store.nodes[nid.slot()].kind == .Skill { .Member } else { .Precondition }
+                    parts.push(agent_wiki.model.Participant.new(nid, role))
+                }
+            }
+            if parts.len() >= 2 {
+                let _ = try store.add_hyperedge(
+                    .WorkflowStep,
+                    "induced_workflow:${wf_id.label()}",
+                    move parts,
+                    1.15,
+                    agent_wiki.model.Opinion.from_source(.CuratedWiki, sr),
+                    agent_wiki.model.BiTemporal.at(now),
+                )
+            }
+        }
+
+        induced.push(InducedWorkflow {
+            node_id: wf_id,
+            steps: pat.steps.clone(),
+            support: pat.support,
+            success_rate: sr,
+            mdl_gain_bits: pat.mdl_gain_bits,
+        })
+    }
+    induced
+}
+
+priv fn normalize_steps(steps: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in steps {
+        let clean = std.text.ascii_lower_str(s.trim())
+        if !clean.is_empty() { out.push(move clean) }
+    }
+    out
+}
+
+priv fn is_subslice(needle: Vec<str>, haystack: Vec<str>) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() { return false }
+    let lim = haystack.len() - needle.len()
+    for start in 0..=lim {
+        let ok = true
+        for k in 0..needle.len() {
+            if haystack[start + k] != needle[k] { ok = false; break }
+        }
+        if ok { return true }
+    }
+    false
+}

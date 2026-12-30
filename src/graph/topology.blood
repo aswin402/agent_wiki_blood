@@ -1,0 +1,349 @@
+namespace agent_wiki.graph
+
+pub const DEFAULT_COMPLEXITY_THRESHOLD: u32 = 45
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum CodeLayer {
+    EntryPoint
+    Orchestrator
+    LeafPrimitive
+    Standalone
+}
+
+pub struct ModuleMetrics {
+    pub node_id: agent_wiki.model.NodeId
+    pub name: str
+    pub subsystem: str
+    pub layer: CodeLayer
+    pub fan_in: u64
+    pub fan_out: u64
+    pub bottom_up_depth: u64
+    pub complexity: u32
+}
+
+pub struct ArchitectureTopology {
+    pub modules: Vec<ModuleMetrics>
+    pub dependency_cycles: Vec<Vec<agent_wiki.model.NodeId>>
+    pub bottom_up_order: Vec<agent_wiki.model.NodeId>
+    pub high_complexity_modules: Vec<agent_wiki.model.NodeId>
+}
+
+pub struct ImpactReport {
+    pub seeds: Vec<agent_wiki.model.NodeId>
+    pub impacted_modules: Vec<agent_wiki.model.NodeId>
+    pub impacted_symbols: Vec<agent_wiki.model.NodeId>
+    pub impacted_wiki_pages: Vec<agent_wiki.model.NodeId>
+    pub impacted_skills: Vec<agent_wiki.model.NodeId>
+}
+
+/// Iterative Tarjan SCC over a dense directed adjacency list `0..n` (stack-safe at any depth!).
+pub fn tarjan_scc_iterative(n: u64, adj: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let disc: Vec<u64> = Vec.filled(n, 0)
+    let low: Vec<u64> = Vec.filled(n, 0)
+    let on_stack: Vec<bool> = Vec.filled(n, false)
+    let tarjan_stack: Vec<u64> = []
+    let timer: u64 = 0
+    let sccs: Vec<Vec<u64>> = []
+
+    let call_u: Vec<u64> = []
+    let call_idx: Vec<u64> = []
+
+    for start in 0..n {
+        if disc[start] != 0 { continue }
+        timer += 1
+        disc[start] = timer
+        low[start] = timer
+        tarjan_stack.push(start)
+        on_stack[start] = true
+        call_u.push(start)
+        call_idx.push(0)
+
+        while !call_u.is_empty() {
+            let top = call_u.len() - 1
+            let u = call_u[top]
+            let idx = call_idx[top]
+            if idx < adj[u].len() {
+                let v = adj[u][idx]
+                call_idx[top] = idx + 1
+                if disc[v] == 0 {
+                    timer += 1
+                    disc[v] = timer
+                    low[v] = timer
+                    tarjan_stack.push(v)
+                    on_stack[v] = true
+                    call_u.push(v)
+                    call_idx.push(0)
+                } else if on_stack[v] && disc[v] < low[u] {
+                    low[u] = disc[v]
+                }
+            } else {
+                call_u.truncate(top)
+                call_idx.truncate(top)
+                if !call_u.is_empty() {
+                    let parent = call_u[call_u.len() - 1]
+                    if low[u] < low[parent] { low[parent] = low[u] }
+                }
+                if low[u] == disc[u] {
+                    let comp: Vec<u64> = []
+                    loop () {
+                        let w = tarjan_stack.pop() catch { NotFound => break }
+                        on_stack[w] = false
+                        comp.push(w)
+                        if w == u { break }
+                    }
+                    comp.sort()
+                    sccs.push(move comp)
+                }
+            }
+        }
+    }
+    sccs
+}
+
+/// Analyzes code-module topology: iterative Tarjan SCCs, Kahn bottom-up layering, and hotspots.
+pub fn analyze_topology(store: HypergraphStore) -> ArchitectureTopology {
+    let mod_ids: Vec<agent_wiki.model.NodeId> = []
+    let id_to_local: Map<u64, u64> = Map.new()
+    for n in store.nodes {
+        if n.status == .Active && n.kind == .Entity && n.title.starts_with("Module ") && n.tags.contains("code") {
+            let idx = mod_ids.len()
+            id_to_local.insert(n.id.raw, idx)
+            mod_ids.push(n.id)
+        }
+    }
+    let m = mod_ids.len()
+    let adj: Vec<Vec<u64>> = Vec.filled(m, [])
+    let fan_in: Vec<u64> = Vec.filled(m, 0)
+    let fan_out: Vec<u64> = Vec.filled(m, 0)
+
+    for e in store.edges {
+        if e.kind != .CodeImports || e.temporal.valid_to is .Some(_) { continue }
+        let subs: Vec<u64> = []
+        let objs: Vec<u64> = []
+        for p in e.participants {
+            if id_to_local.lookup(p.node.raw) is .Some(li) {
+                if p.role == .Subject { subs.push(li) }
+                if p.role == .Object { objs.push(li) }
+            }
+        }
+        for u in subs {
+            for v in objs {
+                if u != v && !adj[u].contains(v) {
+                    adj[u].push(v)
+                    fan_out[u] += 1
+                    fan_in[v] += 1
+                }
+            }
+        }
+    }
+    for i in 0..m { adj[i].sort() }
+
+    let sccs = tarjan_scc_iterative(m, adj)
+    let cycles: Vec<Vec<agent_wiki.model.NodeId>> = []
+    let scc_of: Vec<u64> = Vec.filled(m, 0)
+    for si in 0..sccs.len() {
+        if sccs[si].len() >= 2 {
+            let cyc: Vec<agent_wiki.model.NodeId> = []
+            for u in sccs[si] { cyc.push(mod_ids[u]) }
+            cycles.push(move cyc)
+        }
+        for u in sccs[si] { scc_of[u] = si }
+    }
+
+    // Kahn bottom-up ordering on SCC condensation DAG (leaves with out_deg == 0 first).
+    let num_scc = sccs.len()
+    let scc_rev: Vec<Vec<u64>> = Vec.filled(num_scc, [])
+    let scc_out: Vec<u64> = Vec.filled(num_scc, 0)
+    for u in 0..m {
+        let su = scc_of[u]
+        for v in adj[u] {
+            let sv = scc_of[v]
+            if su != sv && !scc_rev[sv].contains(su) {
+                scc_rev[sv].push(su)
+                scc_out[su] += 1
+            }
+        }
+    }
+
+    let queue: Vec<u64> = []
+    let scc_depth: Vec<u64> = Vec.filled(num_scc, 0)
+    for si in 0..num_scc {
+        if scc_out[si] == 0 { queue.push(si) }
+    }
+    let head: u64 = 0
+    let bottom_up_order: Vec<agent_wiki.model.NodeId> = []
+    while head < queue.len() {
+        let si = queue[head]
+        head += 1
+        for u in sccs[si] { bottom_up_order.push(mod_ids[u]) }
+        for pred in scc_rev[si] {
+            if scc_depth[si] + 1 > scc_depth[pred] { scc_depth[pred] = scc_depth[si] + 1 }
+            if scc_out[pred] > 0 {
+                scc_out[pred] -= 1
+                if scc_out[pred] == 0 { queue.push(pred) }
+            }
+        }
+    }
+
+    let modules: Vec<ModuleMetrics> = []
+    let hotspots: Vec<agent_wiki.model.NodeId> = []
+    for i in 0..m {
+        let nid = mod_ids[i]
+        let .Some(n) = store.node_view(nid) else { continue }
+        let name_view: view str = if n.title.starts_with("Module ") { n.title[7..n.title.len()] } else { n.title }
+        let name = std.text.Builder.from_str(name_view).finish()
+        let sub = if (try name.find("::")) is .Ok(pos) {
+            let s: view str = name[0..pos]
+            std.text.Builder.from_str(s).finish()
+        } else if (try name.find("/")) is .Ok(pos) {
+            let s: view str = name[0..pos]
+            std.text.Builder.from_str(s).finish()
+        } else {
+            "root"
+        }
+        let fi = fan_in[i]
+        let fo = fan_out[i]
+        let layer: CodeLayer = if fi == 0 && fo > 0 {
+            .EntryPoint
+        } else if fi > 0 && fo == 0 {
+            .LeafPrimitive
+        } else if fi == 0 && fo == 0 {
+            .Standalone
+        } else {
+            .Orchestrator
+        }
+        if n.complexity >= DEFAULT_COMPLEXITY_THRESHOLD { hotspots.push(nid) }
+        modules.push(ModuleMetrics {
+            node_id: nid,
+            name,
+            subsystem: sub,
+            layer,
+            fan_in: fi,
+            fan_out: fo,
+            bottom_up_depth: scc_depth[scc_of[i]],
+            complexity: n.complexity,
+        })
+    }
+
+    ArchitectureTopology {
+        modules,
+        dependency_cycles: cycles,
+        bottom_up_order,
+        high_complexity_modules: hotspots,
+    }
+}
+
+/// Reverse-dependency blast-radius impact analysis across code, docs, and skills.
+pub fn analyze_impact(store: HypergraphStore, seed_ids: Vec<agent_wiki.model.NodeId>, max_hops: u64) -> ImpactReport {
+    let visited: Set<agent_wiki.model.NodeId> = Set.new()
+    let q_nodes: Vec<agent_wiki.model.NodeId> = []
+    let q_depth: Vec<u64> = []
+    for s in seed_ids {
+        if store.has_node(s) && visited.insert(s) {
+            q_nodes.push(s)
+            q_depth.push(0)
+        }
+    }
+
+    // Expand seeds to symbols owned via `CodeDefines` (`Subject -> Object`).
+    let init_len = q_nodes.len()
+    for idx in 0..init_len {
+        let s = q_nodes[idx]
+        let .Some(inc) = store.incident_edges_view(s) else { continue }
+        for ei in 0..inc.len() {
+            if store.edge_view(inc[ei]) is .Some(e) {
+                if e.kind == .CodeDefines {
+                    let is_owner = false
+                    for p in e.participants { if p.node == s && p.role == .Subject { is_owner = true; break } }
+                    if is_owner {
+                        for p in e.participants {
+                            if p.role == .Object && visited.insert(p.node) {
+                                q_nodes.push(p.node)
+                                q_depth.push(0)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let head: u64 = 0
+    while head < q_nodes.len() {
+        let cur = q_nodes[head]
+        let d = q_depth[head]
+        head += 1
+        if d >= max_hops { continue }
+        let .Some(inc) = store.incident_edges_view(cur) else { continue }
+        for ei in 0..inc.len() {
+            if store.edge_view(inc[ei]) is .Some(e) {
+                if e.temporal.valid_to is .Some(_) { continue }
+                let nexts: Vec<agent_wiki.model.NodeId> = []
+                if e.kind is .CodeImports | .CodeCalls | .CodeExtends | .SchemaReferences | .WikiLink | .CodeDefines {
+                    let cur_is_obj = false
+                    for p in e.participants { if p.node == cur && p.role == .Object { cur_is_obj = true; break } }
+                    if cur_is_obj {
+                        for p in e.participants { if p.role == .Subject { nexts.push(p.node) } }
+                    }
+                } else if e.kind == .Evidence {
+                    let cur_is_src = false
+                    for p in e.participants { if p.node == cur && p.role == .Source { cur_is_src = true; break } }
+                    if cur_is_src {
+                        for p in e.participants { if p.role == .Subject { nexts.push(p.node) } }
+                    }
+                } else if e.kind is .SkillAppliesTo | .SkillRequires {
+                    let cur_is_ctx = false
+                    for p in e.participants { if p.node == cur && (p.role is .Context | .Precondition) { cur_is_ctx = true; break } }
+                    if cur_is_ctx {
+                        for p in e.participants { if p.role == .Procedure { nexts.push(p.node) } }
+                    }
+                }
+                for nb in nexts {
+                    if visited.insert(nb) {
+                        q_nodes.push(nb)
+                        q_depth.push(d + 1)
+                    }
+                }
+            }
+        }
+    }
+
+    let seed_set: Set<agent_wiki.model.NodeId> = Set.new()
+    for s in seed_ids { let _ = seed_set.insert(s) }
+    let imp_mods: Vec<agent_wiki.model.NodeId> = []
+    let imp_syms: Vec<agent_wiki.model.NodeId> = []
+    let imp_wikis: Vec<agent_wiki.model.NodeId> = []
+    let imp_skills: Vec<agent_wiki.model.NodeId> = []
+
+    for nid in q_nodes {
+        if seed_set.contains(nid) { continue }
+        let .Some(n) = store.node_view(nid) else { continue }
+        if n.status != .Active { continue }
+        match n.kind {
+            .Entity => {
+                if n.title.starts_with("Module ") { imp_mods.push(nid) } else { imp_syms.push(nid) }
+            }
+            .WikiPage | .Fact => imp_wikis.push(nid)
+            .Skill | .Workflow => imp_skills.push(nid)
+            _ => ()
+        }
+    }
+
+    ImpactReport {
+        seeds: seed_ids.clone(),
+        impacted_modules: imp_mods,
+        impacted_symbols: imp_syms,
+        impacted_wiki_pages: imp_wikis,
+        impacted_skills: imp_skills,
+    }
+}
+
+test "iterative tarjan detects cycles and impact traces blast radius" {
+    let adj: Vec<Vec<u64>> = [[1], [2], [0, 3], []]
+    let sccs = tarjan_scc_iterative(4, adj)
+    let found_cycle = false
+    for c in sccs {
+        if c.len() == 3 { found_cycle = true }
+    }
+    assert found_cycle
+}

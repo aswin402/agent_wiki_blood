@@ -1,0 +1,167 @@
+namespace agent_wiki.io
+
+/// Sends a length-prefixed frame (`u32 LE` + payload) over a connected socket fd.
+pub fn send_frame(fd: std.os.Fd, payload: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let hdr = std.bytes.Bytes.with_capacity(4 + payload.len())
+    hdr.push_u32_le(payload.len().to_u32())
+    hdr.push_bytes(payload)
+    std.sys.Net.send(fd, hdr.view_of())?
+}
+
+/// Reads one length-prefixed frame into `buf` (reusing buffer capacity for ZERO per-request allocs!).
+/// Returns `false` on clean EOF.
+pub fn recv_frame_into(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    buf.clear()
+    let got_hdr: u64 = 0
+    while got_hdr < 4 {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 4 - got_hdr)?
+        if n == 0 { return false }
+        got_hdr += n
+    }
+    let v = buf.view_of()
+    let frame_len: u64 = v[0].to_u64()
+        | (v[1].to_u64() << 8)
+        | (v[2].to_u64() << 16)
+        | (v[3].to_u64() << 24)
+    if frame_len > 16_777_216 { return false }
+    buf.clear()
+    let got: u64 = 0
+    while got < frame_len {
+        let n = std.sys.Net.recv_upto(fd, mut buf, frame_len - got)?
+        if n == 0 { return false }
+        got += n
+    }
+    true
+}
+
+/// Handles a single warm-daemon protocol request (`PING`, `STATS`, `SEARCH\t<query>`, `PACK\t<budget>\t<query>`, `QUIT`)!
+/// Returns `(response_str, should_stop)`.
+pub fn handle_daemon_request(
+    mut wiki: agent_wiki.AgentWiki,
+    req_line: str,
+    now: agent_wiki.model.Timestamp,
+) -> (str, bool) {
+    if req_line == "PING" { return ("PONG", false) }
+    if req_line == "QUIT" { return ("BYE", true) }
+    if req_line == "STATS" {
+        return ("nodes=${wiki.store.node_count()} edges=${wiki.store.edge_count()} rev=${wiki.store.revision}", false)
+    }
+    if req_line.starts_with("SEARCH\t") {
+        let q_v: view str = req_line[7..req_line.len()]
+        let q = std.text.Builder.from_str(q_v).finish()
+        let res = wiki.search(agent_wiki.retrieval.QueryRequest.current(q, now).with_top_k(5))
+        let sb = std.text.Builder.with_capacity(256)
+        sb.push_str("OK ${res.ranked.len()}\n")
+        for sn in res.ranked {
+            if wiki.store.node_view(sn.node_id) is .Some(n) {
+                sb.push_str("${n.id.label()}\t${n.title}\n")
+            }
+        }
+        return (sb.finish(), false)
+    }
+    if req_line.starts_with("PACK\t") {
+        let rest_v: view str = req_line[5..req_line.len()]
+        let rest = std.text.Builder.from_str(rest_v).finish()
+        if (try rest.find("\t")) is .Ok(tab) {
+            let b_v: view str = rest[0..tab]
+            let q_v: view str = rest[(tab + 1)..rest.len()]
+            let budget_opt: Option<u64> = try std.num.parse_u64(std.text.Builder.from_str(b_v).finish())
+            let budget = budget_opt ?? 400
+            let q = std.text.Builder.from_str(q_v).finish()
+            let pkt = wiki.pack(agent_wiki.retrieval.QueryRequest.current(q, now), agent_wiki.retrieval.PackerConfig.with_budget(budget))
+            return (pkt.rendered, false)
+        }
+    }
+    ("ERR unknown command", false)
+}
+
+/// Runs a real resident Unix-Domain-Socket Warm Daemon (`0600` permissions) until `QUIT`!
+pub fn serve_warm_daemon_unix(
+    mut wiki: agent_wiki.AgentWiki,
+    sock_path: str,
+    now: agent_wiki.model.Timestamp,
+) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { agent_wiki.WikiError } {
+    let _ = try std.sys.Fs.remove(sock_path)
+    let listener = std.sys.Unix.listen_with_mode(sock_path, 64, 0o600) catch {
+        e => fail agent_wiki.WikiError.Io("unix listen failed: ${std.text.show(e)}")
+    }
+    defer {
+        std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Fs.remove(sock_path)
+    }
+    let rx_buf = std.bytes.Bytes.with_capacity(4096)
+    let stop = false
+    while !stop {
+        let client = std.sys.Unix.accept(listener) catch {
+            e => fail agent_wiki.WikiError.Io("unix accept failed: ${std.text.show(e)}")
+        }
+        defer { std.sys.Net.close_quiet(move client) }
+        while !stop {
+            let ok = recv_frame_into(client, mut rx_buf) catch { _ => false }
+            if !ok { break }
+            let req = rx_buf.to_str() catch { _ => "" }
+            let (resp, should_stop) = handle_daemon_request(mut wiki, req, now)
+            let resp_bytes: [u8] = resp
+            let _ = try send_frame(client, resp_bytes)
+            if should_stop { stop = true }
+        }
+    }
+}
+
+/// Measures genuine kernel IPC Unix-domain-socket round-trip latency over `std.sys.Unix.pair()`
+/// (exact full OS socket framing + warm in-memory `AgentWiki.search` / `PING`)!
+pub fn benchmark_warm_daemon_ipc(
+    mut wiki: agent_wiki.AgentWiki,
+    query: str,
+    now: agent_wiki.model.Timestamp,
+    iters: u64,
+) -> (u64, u64, bool) needs { std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    let (client_fd, server_fd) = std.sys.Unix.pair()?
+    defer {
+        std.sys.Net.close_quiet(move client_fd)
+        std.sys.Net.close_quiet(move server_fd)
+    }
+    let srv_buf = std.bytes.Bytes.with_capacity(1024)
+    let cli_buf = std.bytes.Bytes.with_capacity(1024)
+
+    // 1. Measure pure socket PING round-trip.
+    let ping_b: [u8] = "PING"
+    let tp0 = std.perf.now_ns()
+    for _ in 0..iters {
+        send_frame(client_fd, ping_b)?
+        let _ = recv_frame_into(server_fd, mut srv_buf)?
+        let (r, _) = handle_daemon_request(mut wiki, srv_buf.to_str() catch { _ => "" }, now)
+        let rb: [u8] = r
+        send_frame(server_fd, rb)?
+        let _ = recv_frame_into(client_fd, mut cli_buf)?
+    }
+    let ping_ns = (std.perf.now_ns() - tp0) / (if iters == 0 { 1 } else { iters })
+
+    // 2. Measure warm SEARCH over real Unix socket IPC!
+    let search_req = "SEARCH\t$query"
+    let req_b: [u8] = search_req
+    let ok = true
+    let ts0 = std.perf.now_ns()
+    for _ in 0..iters {
+        send_frame(client_fd, req_b)?
+        let _ = recv_frame_into(server_fd, mut srv_buf)?
+        let (r, _) = handle_daemon_request(mut wiki, srv_buf.to_str() catch { _ => "" }, now)
+        let rb: [u8] = r
+        send_frame(server_fd, rb)?
+        let _ = recv_frame_into(client_fd, mut cli_buf)?
+        let resp_s = cli_buf.to_str() catch { _ => "" }
+        if !resp_s.starts_with("OK ") { ok = false }
+    }
+    let search_us = (std.perf.now_ns() - ts0) / (if iters == 0 { 1000 } else { iters * 1000 })
+    (ping_ns / 1000, search_us, ok)
+}
+
+test "warm unix-socket daemon round-trip serves PING and SEARCH cleanly" {
+    provide { std.sys.Host } {
+        let wiki = agent_wiki.AgentWiki.new()
+        let now = agent_wiki.model.Timestamp.new(100)
+        let _ = wiki.retain(agent_wiki.model.NodeDraft.new(.Fact, "Quorum Lease", "Raft lease timeout 500ms", now))?
+        let (_, search_us, ok) = benchmark_warm_daemon_ipc(mut wiki, "raft lease timeout", now, 10)?
+        assert ok && search_us < 5000
+    }
+}
