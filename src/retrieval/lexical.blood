@@ -148,6 +148,8 @@ pub struct LexicalIndex {
     pub scratch_raw_tids: Vec<u64>
     pub scratch_q_hashes: Vec<u64>
     pub scratch_q_pairs: Vec<(u64, u64)>
+    scratch_bmw_cursors: Vec<BmwCursor>
+    scratch_bmw_heap: std.BinaryHeap<BmwHeapEntry>
 }
 
 pub fn LexicalIndex.new() -> LexicalIndex {
@@ -186,6 +188,8 @@ pub fn LexicalIndex.new() -> LexicalIndex {
         scratch_raw_tids: Vec.with_capacity(16),
         scratch_q_hashes: Vec.with_capacity(16),
         scratch_q_pairs: Vec.with_capacity(16),
+        scratch_bmw_cursors: Vec.with_capacity(16),
+        scratch_bmw_heap: std.BinaryHeap.with_capacity(164),
     }
 }
 
@@ -529,8 +533,24 @@ pub fn LexicalIndex.score_query_fast(
     query_tags: Vec<str>,
     query_embedding: Option<Vec<f32>>,
 ) -> Vec<LexicalSeedHit> {
+    let out: Vec<LexicalSeedHit> = Vec.with_capacity(96)
+    idx.score_query_fast_into(store, query, query_tags, query_embedding, mut out)
+    out
+}
+
+/// True ZERO-HEAP-ALLOCATION hot-path scorer writing directly into caller's reusable `out` buffer!
+@overflow(wrap)
+pub fn LexicalIndex.score_query_fast_into(
+    mut idx: LexicalIndex,
+    store: agent_wiki.graph.HypergraphStore,
+    query: str,
+    query_tags: Vec<str>,
+    query_embedding: Option<Vec<f32>>,
+    mut out: Vec<LexicalSeedHit>,
+) {
+    out.clear()
     let n = idx.docs.len()
-    if n == 0 { return [] }
+    if n == 0 { return }
 
     let raw_tids = std.mem.take(mut idx.scratch_raw_tids)
     raw_tids.clear()
@@ -559,11 +579,20 @@ pub fn LexicalIndex.score_query_fast(
         idx.scratch_raw_tids = move raw_tids
         idx.scratch_q_hashes = move unique_hashes
         idx.scratch_tok_buf = move tok_buf
-        return []
+        return
     }
 
     let unique_q_terms = unique_hashes.len().to_f64()
-    raw_tids.sort()
+    // Zero-alloc insertion sort on tiny query term list (typically 2..12 terms!).
+    for i in 1..raw_tids.len() {
+        let key = raw_tids[i]
+        let j = i
+        while j > 0 && raw_tids[j - 1] > key {
+            raw_tids[j] = raw_tids[j - 1]
+            j -= 1
+        }
+        raw_tids[j] = key
+    }
     let query_ids = std.mem.take(mut idx.scratch_q_pairs)
     query_ids.clear()
     for tid in raw_tids {
@@ -591,19 +620,9 @@ pub fn LexicalIndex.score_query_fast(
     let one_minus_b = 1.0 - BM25_B
     let k1_plus_1 = BM25_K1 + 1.0
 
-    // 1. Inverted BM25+ scoring with Block-Max WAND on >= 1024 docs & >= 2 query terms!
+    // 1. Zero-alloc Inverted BM25+ scoring with Block-Max WAND on >= 1024 docs & >= 2 query terms!
     if idx.doc_count >= 1024 && query_ids.len() >= 2 {
-        let bmw_hits = idx.bmw_top_k_indices(query_ids, 160)
-        for h in bmw_hits {
-            let doc_idx = h.doc_idx
-            idx.scratch_bm25[doc_idx] = h.score
-            idx.scratch_term_hits[doc_idx] = if h.matched > 65535 { 65535 } else { h.matched.to_u16() }
-            bm25_touched.push(doc_idx)
-            if !idx.scratch_touched[doc_idx] {
-                idx.scratch_touched[doc_idx] = true
-                touched.push(doc_idx)
-            }
-        }
+        idx.bmw_top_k_into_scratch(query_ids, 160, mut bm25_touched, mut touched)
     } else {
         for qpair in query_ids {
             let tid = qpair.0
@@ -727,7 +746,7 @@ pub fn LexicalIndex.score_query_fast(
         idx.scratch_tri_list = move tri_touched
         idx.scratch_trig_list = move trig_touched
         idx.scratch_dense_list = move dense_touched
-        return []
+        return
     }
 
     let max_bm25: f64 = 1.0e-9
@@ -747,7 +766,6 @@ pub fn LexicalIndex.score_query_fast(
         if idx.scratch_rrf[i] > max_rrf { max_rrf = idx.scratch_rrf[i] }
     }
 
-    let out: Vec<LexicalSeedHit> = Vec.with_capacity(touched.len())
     for i in touched {
         let raw_b = idx.scratch_bm25[i]
         let bm25_n = raw_b / max_bm25
@@ -787,13 +805,7 @@ pub fn LexicalIndex.score_query_fast(
     }
 
     if out.len() > 96 {
-        out.sort_by { a, b =>
-            if b.signals.fused > a.signals.fused { .Greater }
-            else if b.signals.fused < a.signals.fused { .Less }
-            else if a.node_id.raw < b.node_id.raw { .Less }
-            else if a.node_id.raw > b.node_id.raw { .Greater }
-            else { .Equal }
-        }
+        shellsort_seed_hits_desc(mut out)
         out.truncate(96)
     }
 
@@ -807,17 +819,47 @@ pub fn LexicalIndex.score_query_fast(
     idx.scratch_tri_list = move tri_touched
     idx.scratch_trig_list = move trig_touched
     idx.scratch_dense_list = move dense_touched
-    out
 }
 
-/// Score-exact 64-doc `Block-Max WAND` internal hot path using `std.BinaryHeap`.
-priv fn LexicalIndex.bmw_top_k_indices(
-    idx: LexicalIndex,
+/// Zero-alloc in-place ShellSort for `LexicalSeedHit` descending by `(fused, node_id asc)`.
+@overflow(wrap)
+priv fn shellsort_seed_hits_desc(mut v: Vec<LexicalSeedHit>) {
+    let n = v.len()
+    let gap = n >> 1
+    while gap > 0 {
+        for i in gap..n {
+            let tmp = v[i]
+            let j = i
+            while j >= gap && seed_hit_gt(tmp, v[j - gap]) {
+                v[j] = v[j - gap]
+                j -= gap
+            }
+            v[j] = tmp
+        }
+        gap = gap >> 1
+    }
+}
+
+priv fn seed_hit_gt(a: LexicalSeedHit, b: LexicalSeedHit) -> bool {
+    a.signals.fused > b.signals.fused || (a.signals.fused == b.signals.fused && a.node_id.raw < b.node_id.raw)
+}
+
+/// Zero-allocation score-exact 64-doc `Block-Max WAND` writing directly into `scratch_bm25`!
+@inline(never)
+@overflow(wrap)
+priv fn LexicalIndex.bmw_top_k_into_scratch(
+    mut idx: LexicalIndex,
     query_ids: Vec<(u64, u64)>,
     top_k: u64,
-) -> Vec<BmwHeapEntry> {
+    mut bm25_touched: Vec<u64>,
+    mut touched: Vec<u64>,
+) {
+    let cursors = std.mem.take(mut idx.scratch_bmw_cursors)
+    cursors.clear()
+    let heap = std.mem.take(mut idx.scratch_bmw_heap)
+    heap.clear()
+
     let n_docs = idx.docs.len().to_f64()
-    let cursors: Vec<BmwCursor> = Vec.with_capacity(query_ids.len())
     for qpair in query_ids {
         let tid = qpair.0
         let q_count = qpair.1
@@ -838,9 +880,12 @@ priv fn LexicalIndex.bmw_top_k_indices(
             })
         }
     }
-    if cursors.is_empty() || top_k == 0 { return [] }
+    if cursors.is_empty() || top_k == 0 {
+        idx.scratch_bmw_cursors = move cursors
+        idx.scratch_bmw_heap = move heap
+        return
+    }
 
-    let heap: std.BinaryHeap<BmwHeapEntry> = std.BinaryHeap.with_capacity(top_k + 1)
     let threshold: f64 = 0.0
     let inv_avg_len = 1.0 / std.f64.max(idx.avg_doc_len, 1.0e-9)
     let one_minus_b = 1.0 - BM25_B
@@ -848,15 +893,14 @@ priv fn LexicalIndex.bmw_top_k_indices(
     let nc = cursors.len()
 
     loop () {
-        // Insertion sort tiny cursor list (2..8 elements).
         for i in 1..nc {
+            let key = cursors[i]
             let j = i
-            while j > 0 && cursors[j - 1].cur_doc > cursors[j].cur_doc {
-                let tmp = cursors[j - 1]
-                cursors[j - 1] = cursors[j]
-                cursors[j] = tmp
+            while j > 0 && cursors[j - 1].cur_doc > key.cur_doc {
+                cursors[j] = cursors[j - 1]
                 j -= 1
             }
+            cursors[j] = key
         }
         if cursors[0].cur_doc == std.u64.MAX { break }
 
@@ -873,15 +917,18 @@ priv fn LexicalIndex.bmw_top_k_indices(
         if pivot_idx == nc { break }
         let pivot_doc = cursors[pivot_idx].cur_doc
 
-        // Block-level upper bound check.
+        // Block-level upper bound check with O(log skip) galloping!
         let blk_ub: f64 = 0.0
         let min_blk_end: u64 = std.u64.MAX
         for i in 0..nc {
-            if cursors[i].cur_doc > pivot_doc { break }
+            let cdoc = cursors[i].cur_doc
+            if cdoc > pivot_doc { break }
             let tid = cursors[i].tid
             let b = cursors[i].blk_idx
             let blen = idx.block_max[tid].len()
-            while b < blen && idx.block_max[tid][b].max_doc_idx < pivot_doc { b += 1 }
+            if cdoc < pivot_doc {
+                b = gallop_block(idx.block_max[tid].view_of(), b, blen, pivot_doc)
+            }
             if b < blen {
                 let blk = idx.block_max[tid][b]
                 blk_ub += blk.max_score * cursors[i].q_boost
@@ -942,7 +989,6 @@ priv fn LexicalIndex.bmw_top_k_indices(
                 if heap.peek_view() is .Some(top) { threshold = top.score }
             }
         } else {
-            // Advance ALL cursors strictly before pivot_doc in ONE shot (score-exact: sum of max_upper[0..pivot_idx] <= threshold!).
             for i in 0..pivot_idx {
                 let c = cursors[i]
                 advance_cursor(idx, mut c, pivot_doc)
@@ -951,15 +997,47 @@ priv fn LexicalIndex.bmw_top_k_indices(
         }
     }
 
-    heap.into_vec()
+    while heap.pop() is .Some(h) {
+        let doc_idx = h.doc_idx
+        idx.scratch_bm25[doc_idx] = h.score
+        idx.scratch_term_hits[doc_idx] = if h.matched > 65535 { 65535 } else { h.matched.to_u16() }
+        bm25_touched.push(doc_idx)
+        if !idx.scratch_touched[doc_idx] {
+            idx.scratch_touched[doc_idx] = true
+            touched.push(doc_idx)
+        }
+    }
+
+    idx.scratch_bmw_cursors = move cursors
+    idx.scratch_bmw_heap = move heap
 }
 
+/// Exponential galloping search over `block_max` (`O(log(skip))` instead of linear scan on 25K+ docs!).
+@inline(always)
+@overflow(wrap)
+priv fn gallop_block(blocks: [PostingBlock], start: u64, blen: u64, target_doc: u64) -> u64 {
+    if start >= blen || blocks[start].max_doc_idx >= target_doc { return start }
+    let lo = start + 1
+    let step: u64 = 1
+    let hi = lo
+    while hi < blen && blocks[hi].max_doc_idx < target_doc {
+        lo = hi + 1
+        step = step << 1
+        hi = lo + step
+    }
+    if hi > blen { hi = blen }
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1)
+        if blocks[mid].max_doc_idx < target_doc { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+@overflow(wrap)
 priv fn advance_cursor(idx: LexicalIndex, mut c: BmwCursor, target_doc: u64) {
     let tid = c.tid
     let blen = idx.block_max[tid].len()
-    while c.blk_idx < blen && idx.block_max[tid][c.blk_idx].max_doc_idx < target_doc {
-        c.blk_idx += 1
-    }
+    c.blk_idx = gallop_block(idx.block_max[tid].view_of(), c.blk_idx, blen, target_doc)
     if c.blk_idx >= blen {
         c.pos = idx.postings[tid].len()
         c.cur_doc = std.u64.MAX
@@ -968,9 +1046,8 @@ priv fn advance_cursor(idx: LexicalIndex, mut c: BmwCursor, target_doc: u64) {
     let blk = idx.block_max[tid][c.blk_idx]
     let lo = if c.pos > blk.start { c.pos } else { blk.start }
     let hi = blk.end
-    // Binary search inside the 64-doc block.
     while lo < hi {
-        let mid = lo + (hi - lo) / 2
+        let mid = lo + ((hi - lo) >> 1)
         if idx.postings[tid][mid].doc_idx.to_u64() < target_doc {
             lo = mid + 1
         } else {
@@ -986,6 +1063,8 @@ priv fn advance_cursor(idx: LexicalIndex, mut c: BmwCursor, target_doc: u64) {
     }
 }
 
+/// Zero-alloc in-place ShellSort RRF ranker (eliminates `std.merge_idx` allocation on every query!).
+@overflow(wrap)
 priv fn add_rrf_ranks(
     mut indices: Vec<u64>,
     scores: Vec<f64>,
@@ -993,17 +1072,30 @@ priv fn add_rrf_ranks(
     mut rrf_arr: Vec<f64>,
     docs: Vec<IndexedDoc>,
 ) {
-    if indices.is_empty() { return }
-    indices.sort_by { a, b =>
-        let sa = scores[a]
-        let sb = scores[b]
-        if sb > sa { .Greater }
-        else if sb < sa { .Less }
-        else if docs[a].id.raw < docs[b].id.raw { .Less }
-        else if docs[a].id.raw > docs[b].id.raw { .Greater }
-        else { .Equal }
+    let n = indices.len()
+    if n == 0 { return }
+    let gap = n >> 1
+    while gap > 0 {
+        for i in gap..n {
+            let key = indices[i]
+            let ks = scores[key]
+            let kid = docs[key].id.raw
+            let j = i
+            while j >= gap {
+                let prev = indices[j - gap]
+                let ps = scores[prev]
+                if ks > ps || (ks == ps && kid < docs[prev].id.raw) {
+                    indices[j] = prev
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+            indices[j] = key
+        }
+        gap = gap >> 1
     }
-    let lim = if indices.len() > 128 { 128 } else { indices.len() }
+    let lim = if n > 128 { 128 } else { n }
     for rank in 0..lim {
         let doc_idx = indices[rank]
         rrf_arr[doc_idx] += weight / (RRF_K + (rank + 1).to_f64())

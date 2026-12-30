@@ -294,15 +294,30 @@ pub fn run_hypergraph_diffusion_cached(
     temporal: agent_wiki.model.TemporalQuery,
     cfg: HypergraphPprConfig,
 ) -> Vec<PprHit> {
-    if store.node_count() == 0 || seeds.is_empty() { return [] }
+    let out: Vec<PprHit> = Vec.with_capacity(80)
+    run_hypergraph_diffusion_cached_into(store, mut cache, seeds, temporal, cfg, mut out)
+    out
+}
+
+/// Zero-allocation hot-path diffusion writing directly into caller's reusable `out` buffer!
+pub fn run_hypergraph_diffusion_cached_into(
+    store: agent_wiki.graph.HypergraphStore,
+    mut cache: HypergraphCache,
+    seeds: Vec<PprHit>,
+    temporal: agent_wiki.model.TemporalQuery,
+    cfg: HypergraphPprConfig,
+    mut out: Vec<PprHit>,
+) {
+    out.clear()
+    if store.node_count() == 0 || seeds.is_empty() { return }
     match temporal {
         .Current(now) => {
             cache.sync_current(store, now, cfg.edge_size_gamma, cfg.feedback_influence)
-            run_flat_heat_kernel(mut cache, seeds, cfg)
+            run_flat_heat_kernel_into(mut cache, seeds, cfg, mut out)
         }
         .PointInTime { .. } | .AllHistory => {
             let tmp = build_topology(store, temporal, cfg.edge_size_gamma, cfg.feedback_influence)
-            run_flat_heat_kernel(mut tmp, seeds, cfg)
+            run_flat_heat_kernel_into(mut tmp, seeds, cfg, mut out)
         }
     }
 }
@@ -543,19 +558,292 @@ priv fn seed_better(a: PprHit, b: PprHit) -> bool {
     a.score > b.score || (a.score == b.score && a.node_id.raw < b.node_id.raw)
 }
 
-priv fn run_flat_heat_kernel(
+/// Dedicated low-register-pressure neutral-signal heat kernel loop (`@overflow(wrap)` kills loop overflow traps!).
+@inline(never)
+@overflow(wrap)
+priv fn diffuse_neutral_fast(
+    adj_offsets: [u32],
+    adj_entries: [FastAdjEntry],
+    node_stay: [f32],
+    edges_v: [CachedEdge],
+    member_offsets: [u32],
+    edge_members: [FastMemberEntry],
+    mut frontier_val: Vec<f32>,
+    mut next_val: Vec<f32>,
+    mut heat_val: Vec<f32>,
+    mut edge_inflow: Vec<f32>,
+    mut edge_active_srcs: Vec<u16>,
+    mut active_frontier: Vec<u32>,
+    mut next_frontier: Vec<u32>,
+    mut active_edges: Vec<u32>,
+    mut touched_heat: Vec<u32>,
+    heat_t: f64,
+    max_hops: u64,
+    nary_syn: f32,
+) {
+    let term = std.f64.exp(-heat_t)
+    for hop_i in 0..max_hops {
+        term *= heat_t / (hop_i + 1).to_f64()
+        let wk = term.to_f32()
+        if active_frontier.is_empty() { break }
+
+        // Step A (V -> E): 8-byte FastAdjEntry, L2-resident f32, ZERO divisions!
+        for fi in 0..active_frontier.len() {
+            let u32_id = active_frontier[fi]
+            let u = u32_id.to_u64()
+            let mass_u = frontier_val[u]
+            if mass_u < 1.0e-5 { continue }
+            let sf = node_stay[u]
+            if sf > 1.0e-6 {
+                if next_val[u] == 0.0 { next_frontier.push(u32_id) }
+                next_val[u] += sf * mass_u
+            }
+            let adj_start = adj_offsets[u].to_u64()
+            let adj_end = adj_offsets[u + 1].to_u64()
+            for ai in adj_start..adj_end {
+                let ae = adj_entries[ai]
+                let e_idx = ae.edge_idx.to_u64()
+                if edge_inflow[e_idx] == 0.0 { active_edges.push(ae.edge_idx) }
+                edge_inflow[e_idx] += mass_u * ae.norm_push_weight
+                edge_active_srcs[e_idx] += 1
+            }
+        }
+
+        // Step B (E -> V): 16-byte FastMemberEntry (4 per cache line!), ZERO divisions!
+        for ei in 0..active_edges.len() {
+            let e_idx = active_edges[ei].to_u64()
+            let total_inflow = edge_inflow[e_idx]
+            let active_srcs = edge_active_srcs[e_idx]
+            edge_inflow[e_idx] = 0.0
+            edge_active_srcs[e_idx] = 0
+            if total_inflow < 1.0e-6 { continue }
+
+            let m_start = member_offsets[e_idx].to_u64()
+            let m_end = member_offsets[e_idx + 1].to_u64()
+            let member_count = m_end - m_start
+            let synergy: f32 = if active_srcs >= 2 && member_count >= 3 {
+                1.0 + nary_syn * fast_ln_srcs_f32(active_srcs)
+            } else {
+                1.0
+            }
+
+            if edges_v[e_idx].is_supersedes {
+                for mi in m_start..m_end {
+                    let mem = edge_members[mi]
+                    let share = total_inflow * mem.share_no_self
+                    if share > 1.0e-6 {
+                        let v = mem.node_idx.to_u64()
+                        if next_val[v] == 0.0 { next_frontier.push(mem.node_idx) }
+                        next_val[v] += share
+                    }
+                }
+            } else {
+                let syn_inflow = total_inflow * synergy
+                for mi in m_start..m_end {
+                    let mem = edge_members[mi]
+                    let v = mem.node_idx.to_u64()
+                    let fv = frontier_val[v]
+                    let share: f32 = if fv > 0.0 && mem.self_coeff > 0.0 {
+                        let nb = total_inflow - fv * mem.self_coeff
+                        if nb > 0.0 { nb * synergy * mem.share_with_self } else { 0.0 }
+                    } else {
+                        syn_inflow * mem.share_no_self
+                    }
+                    if share > 1.0e-6 {
+                        if next_val[v] == 0.0 { next_frontier.push(mem.node_idx) }
+                        next_val[v] += share
+                    }
+                }
+            }
+        }
+        active_edges.clear()
+
+        for fi in 0..active_frontier.len() { frontier_val[active_frontier[fi].to_u64()] = 0.0 }
+        active_frontier.clear()
+
+        for ni in 0..next_frontier.len() {
+            let v32 = next_frontier[ni]
+            let v = v32.to_u64()
+            let mass = next_val[v]
+            if mass > 1.0e-6 {
+                if heat_val[v] == 0.0 { touched_heat.push(v32) }
+                heat_val[v] += wk * mass
+                if mass > 2.0e-5 {
+                    active_frontier.push(v32)
+                } else {
+                    next_val[v] = 0.0
+                }
+            } else {
+                next_val[v] = 0.0
+            }
+        }
+        next_frontier.clear()
+        let tmp_f = move frontier_val
+        frontier_val = move next_val
+        next_val = move tmp_f
+    }
+}
+
+/// Cold out-of-line dynamic-signal-weight diffusion path so it NEVER inflates the fast-path stack frame!
+@cold
+priv fn diffuse_dynamic_slow(
+    adj_offsets: [u32],
+    adj_entries: [FastAdjEntry],
+    adj_bw: [f32],
+    edges_v: [CachedEdge],
+    member_offsets: [u32],
+    edge_members: [FastMemberEntry],
+    edge_aux: [DynamicMemberAux],
+    mut frontier_val: Vec<f32>,
+    mut next_val: Vec<f32>,
+    mut heat_val: Vec<f32>,
+    mut edge_inflow: Vec<f32>,
+    mut edge_active_srcs: Vec<u16>,
+    mut active_frontier: Vec<u32>,
+    mut next_frontier: Vec<u32>,
+    mut active_edges: Vec<u32>,
+    mut touched_heat: Vec<u32>,
+    heat_t: f64,
+    max_hops: u64,
+    nary_syn: f32,
+    sw: SignalEdgeWeights,
+) {
+    let term = std.f64.exp(-heat_t)
+    for hop_i in 0..max_hops {
+        term *= heat_t / (hop_i + 1).to_f64()
+        let wk = term.to_f32()
+        if active_frontier.is_empty() { break }
+
+        for fi in 0..active_frontier.len() {
+            let u32_id = active_frontier[fi]
+            let u = u32_id.to_u64()
+            let mass_u = frontier_val[u]
+            if mass_u < 1.0e-5 { continue }
+            let adj_start = adj_offsets[u].to_u64()
+            let adj_end = adj_offsets[u + 1].to_u64()
+            let deg_u: f64 = 0.0
+            let assoc_deg_u: f64 = 0.0
+            for ai in adj_start..adj_end {
+                let edge = edges_v[adj_entries[ai].edge_idx.to_u64()]
+                let w = adj_bw[ai].to_f64() * sw.multiplier_for(edge.kind)
+                deg_u += w
+                if edge.is_assoc { assoc_deg_u += w }
+            }
+            if deg_u <= 1.0e-12 {
+                if next_val[u] == 0.0 { next_frontier.push(u32_id) }
+                next_val[u] += 0.65 * mass_u
+                continue
+            }
+            let stay_frac = 0.58 * std.f64.clamp(assoc_deg_u / deg_u, 0.0, 1.0)
+            if stay_frac > 1.0e-6 {
+                if next_val[u] == 0.0 { next_frontier.push(u32_id) }
+                next_val[u] += stay_frac.to_f32() * mass_u
+            }
+            let push_scale = ((1.0 - stay_frac) * mass_u.to_f64()) / deg_u
+            for ai in adj_start..adj_end {
+                let e32 = adj_entries[ai].edge_idx
+                let e_idx = e32.to_u64()
+                let mult = sw.multiplier_for(edges_v[e_idx].kind)
+                if edge_inflow[e_idx] == 0.0 { active_edges.push(e32) }
+                edge_inflow[e_idx] += (push_scale * (adj_bw[ai].to_f64() * mult)).to_f32()
+                edge_active_srcs[e_idx] += 1
+            }
+        }
+
+        for ei in 0..active_edges.len() {
+            let e_idx = active_edges[ei].to_u64()
+            let total_inflow = edge_inflow[e_idx]
+            let active_srcs = edge_active_srcs[e_idx]
+            edge_inflow[e_idx] = 0.0
+            edge_active_srcs[e_idx] = 0
+            if total_inflow < 1.0e-6 { continue }
+            let edge = edges_v[e_idx]
+            let m_start = member_offsets[e_idx].to_u64()
+            let m_end = member_offsets[e_idx + 1].to_u64()
+            let member_count = m_end - m_start
+            let synergy: f32 = if active_srcs >= 2 && member_count >= 3 {
+                1.0 + nary_syn * fast_ln_srcs_f32(active_srcs)
+            } else {
+                1.0
+            }
+            let eff_ew = edge.weight.to_f64() * sw.multiplier_for(edge.kind)
+            for mi in m_start..m_end {
+                let mem = edge_members[mi]
+                let v = mem.node_idx.to_u64()
+                let share: f32 = if edge.is_supersedes {
+                    total_inflow * mem.share_no_self
+                } else {
+                    let ow = edge_aux[mi].ow.to_f64()
+                    let self_flow: f32 = 0.0
+                    if ow > 0.0 && frontier_val[v] > 0.0 {
+                        let s = adj_offsets[v].to_u64()
+                        let e = adj_offsets[v + 1].to_u64()
+                        let dv: f64 = 0.0
+                        for ai in s..e {
+                            dv += adj_bw[ai].to_f64() * sw.multiplier_for(edges_v[adj_entries[ai].edge_idx.to_u64()].kind)
+                        }
+                        if dv > 1.0e-12 {
+                            self_flow = frontier_val[v] * ((eff_ew * ow) / dv).to_f32()
+                        }
+                    }
+                    let nb = total_inflow - self_flow
+                    if nb > 0.0 {
+                        let r = if self_flow > 0.0 { mem.share_with_self } else { mem.share_no_self }
+                        nb * synergy * r
+                    } else {
+                        0.0
+                    }
+                }
+                if share > 1.0e-6 {
+                    if next_val[v] == 0.0 { next_frontier.push(mem.node_idx) }
+                    next_val[v] += share
+                }
+            }
+        }
+        active_edges.clear()
+
+        for fi in 0..active_frontier.len() { frontier_val[active_frontier[fi].to_u64()] = 0.0 }
+        active_frontier.clear()
+
+        for ni in 0..next_frontier.len() {
+            let v32 = next_frontier[ni]
+            let v = v32.to_u64()
+            let mass = next_val[v]
+            if mass > 1.0e-6 {
+                if heat_val[v] == 0.0 { touched_heat.push(v32) }
+                heat_val[v] += wk * mass
+                if mass > 2.0e-5 {
+                    active_frontier.push(v32)
+                } else {
+                    next_val[v] = 0.0
+                }
+            } else {
+                next_val[v] = 0.0
+            }
+        }
+        next_frontier.clear()
+        let tmp_f = move frontier_val
+        frontier_val = move next_val
+        next_val = move tmp_f
+    }
+}
+
+@overflow(wrap)
+priv fn run_flat_heat_kernel_into(
     mut topo: HypergraphCache,
     seeds: Vec<PprHit>,
     cfg: HypergraphPprConfig,
-) -> Vec<PprHit> {
+    mut out: Vec<PprHit>,
+) {
+    out.clear()
     let n = topo.node_count
-    if n == 0 { return [] }
+    if n == 0 { return }
 
     let sorted_seeds = std.mem.take(mut topo.seed_scratch)
     select_top_seeds_into(seeds, cfg.max_seeds, n, mut sorted_seeds)
     if sorted_seeds.is_empty() {
         topo.seed_scratch = move sorted_seeds
-        return []
+        return
     }
 
     let active_frontier = std.mem.take(mut topo.active_frontier_buf)
@@ -594,7 +882,7 @@ priv fn run_flat_heat_kernel(
         topo.next_frontier_buf = move next_frontier
         topo.active_edges_buf = move active_edges
         topo.touched_heat_buf = move touched_heat
-        return []
+        return
     }
     let inv_seed_sum = (1.0 / seed_sum).to_f32()
     for fi in 0..active_frontier.len() {
@@ -604,245 +892,25 @@ priv fn run_flat_heat_kernel(
 
     let heat_t = std.f64.clamp(cfg.alpha * 3.0, 1.2, 3.6)
     let max_hops = if cfg.iterations < 4 { 4 } else if cfg.iterations > 10 { 10 } else { cfg.iterations }
-    let neutral_signals = cfg.signal_weights.is_neutral()
-
-    let term = std.f64.exp(-heat_t)
     let nary_syn = cfg.nary_synergy.to_f32()
 
-    if neutral_signals {
-        let adj_offsets = topo.adj_offsets.view_of()
-        let adj_entries = topo.adj_entries.view_of()
-        let node_stay = topo.node_stay.view_of()
-        let edges_v = topo.edges.view_of()
-        let member_offsets = topo.member_offsets.view_of()
-        let edge_members = topo.edge_members.view_of()
-
-        for hop_i in 0..max_hops {
-            term *= heat_t / (hop_i + 1).to_f64()
-            let wk = term.to_f32()
-            if active_frontier.is_empty() { break }
-
-            // Step A (V -> E): 8-byte FastAdjEntry, L2-resident f32, ZERO divisions!
-            for fi in 0..active_frontier.len() {
-                let u32_id = active_frontier[fi]
-                let u = u32_id.to_u64()
-                let mass_u = frontier_val[u]
-                if mass_u < 1.0e-5 { continue }
-                let sf = node_stay[u]
-                if sf > 1.0e-6 {
-                    if next_val[u] == 0.0 { next_frontier.push(u32_id) }
-                    next_val[u] += sf * mass_u
-                }
-                let adj_start = adj_offsets[u].to_u64()
-                let adj_end = adj_offsets[u + 1].to_u64()
-                for ai in adj_start..adj_end {
-                    let ae = adj_entries[ai]
-                    let e_idx = ae.edge_idx.to_u64()
-                    if edge_inflow[e_idx] == 0.0 { active_edges.push(ae.edge_idx) }
-                    edge_inflow[e_idx] += mass_u * ae.norm_push_weight
-                    edge_active_srcs[e_idx] += 1
-                }
-            }
-
-            // Step B (E -> V): 16-byte FastMemberEntry (4 per cache line!), ZERO `iw <= 0` branch, ZERO divisions!
-            for ei in 0..active_edges.len() {
-                let e_idx = active_edges[ei].to_u64()
-                let total_inflow = edge_inflow[e_idx]
-                let active_srcs = edge_active_srcs[e_idx]
-                edge_inflow[e_idx] = 0.0
-                edge_active_srcs[e_idx] = 0
-                if total_inflow < 1.0e-6 { continue }
-
-                let m_start = member_offsets[e_idx].to_u64()
-                let m_end = member_offsets[e_idx + 1].to_u64()
-                let member_count = m_end - m_start
-                let synergy: f32 = if active_srcs >= 2 && member_count >= 3 {
-                    1.0 + nary_syn * fast_ln_srcs_f32(active_srcs)
-                } else {
-                    1.0
-                }
-
-                if edges_v[e_idx].is_supersedes {
-                    for mi in m_start..m_end {
-                        let mem = edge_members[mi]
-                        let share = total_inflow * mem.share_no_self
-                        if share > 1.0e-6 {
-                            let v = mem.node_idx.to_u64()
-                            if next_val[v] == 0.0 { next_frontier.push(mem.node_idx) }
-                            next_val[v] += share
-                        }
-                    }
-                } else {
-                    let syn_inflow = total_inflow * synergy
-                    for mi in m_start..m_end {
-                        let mem = edge_members[mi]
-                        let v = mem.node_idx.to_u64()
-                        let fv = frontier_val[v]
-                        let share: f32 = if fv > 0.0 && mem.self_coeff > 0.0 {
-                            let nb = total_inflow - fv * mem.self_coeff
-                            if nb > 0.0 { nb * synergy * mem.share_with_self } else { 0.0 }
-                        } else {
-                            syn_inflow * mem.share_no_self
-                        }
-                        if share > 1.0e-6 {
-                            if next_val[v] == 0.0 { next_frontier.push(mem.node_idx) }
-                            next_val[v] += share
-                        }
-                    }
-                }
-            }
-            active_edges.clear()
-
-            for fi in 0..active_frontier.len() { frontier_val[active_frontier[fi].to_u64()] = 0.0 }
-            active_frontier.clear()
-
-            for ni in 0..next_frontier.len() {
-                let v32 = next_frontier[ni]
-                let v = v32.to_u64()
-                let mass = next_val[v]
-                if mass > 1.0e-6 {
-                    if heat_val[v] == 0.0 { touched_heat.push(v32) }
-                    heat_val[v] += wk * mass
-                    if mass > 2.0e-5 {
-                        active_frontier.push(v32)
-                    } else {
-                        next_val[v] = 0.0
-                    }
-                } else {
-                    next_val[v] = 0.0
-                }
-            }
-            next_frontier.clear()
-            let tmp_f = move frontier_val
-            frontier_val = move next_val
-            next_val = move tmp_f
-        }
+    if cfg.signal_weights.is_neutral() {
+        diffuse_neutral_fast(
+            topo.adj_offsets.view_of(), topo.adj_entries.view_of(), topo.node_stay.view_of(),
+            topo.edges.view_of(), topo.member_offsets.view_of(), topo.edge_members.view_of(),
+            mut frontier_val, mut next_val, mut heat_val, mut edge_inflow, mut edge_active_srcs,
+            mut active_frontier, mut next_frontier, mut active_edges, mut touched_heat,
+            heat_t, max_hops, nary_syn,
+        )
     } else {
-        let adj_offsets = topo.adj_offsets.view_of()
-        let adj_entries = topo.adj_entries.view_of()
-        let adj_bw = topo.adj_base_weights.view_of()
-        let edges_v = topo.edges.view_of()
-        let member_offsets = topo.member_offsets.view_of()
-        let edge_members = topo.edge_members.view_of()
-        let edge_aux = topo.edge_member_aux.view_of()
-
-        for hop_i in 0..max_hops {
-            term *= heat_t / (hop_i + 1).to_f64()
-            let wk = term.to_f32()
-            if active_frontier.is_empty() { break }
-
-            for fi in 0..active_frontier.len() {
-                let u32_id = active_frontier[fi]
-                let u = u32_id.to_u64()
-                let mass_u = frontier_val[u]
-                if mass_u < 1.0e-5 { continue }
-                let adj_start = adj_offsets[u].to_u64()
-                let adj_end = adj_offsets[u + 1].to_u64()
-                let deg_u: f64 = 0.0
-                let assoc_deg_u: f64 = 0.0
-                for ai in adj_start..adj_end {
-                    let edge = edges_v[adj_entries[ai].edge_idx.to_u64()]
-                    let w = adj_bw[ai].to_f64() * cfg.signal_weights.multiplier_for(edge.kind)
-                    deg_u += w
-                    if edge.is_assoc { assoc_deg_u += w }
-                }
-                if deg_u <= 1.0e-12 {
-                    if next_val[u] == 0.0 { next_frontier.push(u32_id) }
-                    next_val[u] += 0.65 * mass_u
-                    continue
-                }
-                let stay_frac = 0.58 * std.f64.clamp(assoc_deg_u / deg_u, 0.0, 1.0)
-                if stay_frac > 1.0e-6 {
-                    if next_val[u] == 0.0 { next_frontier.push(u32_id) }
-                    next_val[u] += stay_frac.to_f32() * mass_u
-                }
-                let push_scale = ((1.0 - stay_frac) * mass_u.to_f64()) / deg_u
-                for ai in adj_start..adj_end {
-                    let e32 = adj_entries[ai].edge_idx
-                    let e_idx = e32.to_u64()
-                    let mult = cfg.signal_weights.multiplier_for(edges_v[e_idx].kind)
-                    if edge_inflow[e_idx] == 0.0 { active_edges.push(e32) }
-                    edge_inflow[e_idx] += (push_scale * (adj_bw[ai].to_f64() * mult)).to_f32()
-                    edge_active_srcs[e_idx] += 1
-                }
-            }
-
-            for ei in 0..active_edges.len() {
-                let e_idx = active_edges[ei].to_u64()
-                let total_inflow = edge_inflow[e_idx]
-                let active_srcs = edge_active_srcs[e_idx]
-                edge_inflow[e_idx] = 0.0
-                edge_active_srcs[e_idx] = 0
-                if total_inflow < 1.0e-6 { continue }
-                let edge = edges_v[e_idx]
-                let m_start = member_offsets[e_idx].to_u64()
-                let m_end = member_offsets[e_idx + 1].to_u64()
-                let member_count = m_end - m_start
-                let synergy: f32 = if active_srcs >= 2 && member_count >= 3 {
-                    1.0 + nary_syn * fast_ln_srcs_f32(active_srcs)
-                } else {
-                    1.0
-                }
-                let eff_ew = edge.weight.to_f64() * cfg.signal_weights.multiplier_for(edge.kind)
-                for mi in m_start..m_end {
-                    let mem = edge_members[mi]
-                    let v = mem.node_idx.to_u64()
-                    let share: f32 = if edge.is_supersedes {
-                        total_inflow * mem.share_no_self
-                    } else {
-                        let ow = edge_aux[mi].ow.to_f64()
-                        let self_flow: f32 = 0.0
-                        if ow > 0.0 && frontier_val[v] > 0.0 {
-                            let s = adj_offsets[v].to_u64()
-                            let e = adj_offsets[v + 1].to_u64()
-                            let dv: f64 = 0.0
-                            for ai in s..e {
-                                dv += adj_bw[ai].to_f64() * cfg.signal_weights.multiplier_for(edges_v[adj_entries[ai].edge_idx.to_u64()].kind)
-                            }
-                            if dv > 1.0e-12 {
-                                self_flow = frontier_val[v] * ((eff_ew * ow) / dv).to_f32()
-                            }
-                        }
-                        let nb = total_inflow - self_flow
-                        if nb > 0.0 {
-                            let r = if self_flow > 0.0 { mem.share_with_self } else { mem.share_no_self }
-                            nb * synergy * r
-                        } else {
-                            0.0
-                        }
-                    }
-                    if share > 1.0e-6 {
-                        if next_val[v] == 0.0 { next_frontier.push(mem.node_idx) }
-                        next_val[v] += share
-                    }
-                }
-            }
-            active_edges.clear()
-
-            for fi in 0..active_frontier.len() { frontier_val[active_frontier[fi].to_u64()] = 0.0 }
-            active_frontier.clear()
-
-            for ni in 0..next_frontier.len() {
-                let v32 = next_frontier[ni]
-                let v = v32.to_u64()
-                let mass = next_val[v]
-                if mass > 1.0e-6 {
-                    if heat_val[v] == 0.0 { touched_heat.push(v32) }
-                    heat_val[v] += wk * mass
-                    if mass > 2.0e-5 {
-                        active_frontier.push(v32)
-                    } else {
-                        next_val[v] = 0.0
-                    }
-                } else {
-                    next_val[v] = 0.0
-                }
-            }
-            next_frontier.clear()
-            let tmp_f = move frontier_val
-            frontier_val = move next_val
-            next_val = move tmp_f
-        }
+        diffuse_dynamic_slow(
+            topo.adj_offsets.view_of(), topo.adj_entries.view_of(), topo.adj_base_weights.view_of(),
+            topo.edges.view_of(), topo.member_offsets.view_of(), topo.edge_members.view_of(),
+            topo.edge_member_aux.view_of(),
+            mut frontier_val, mut next_val, mut heat_val, mut edge_inflow, mut edge_active_srcs,
+            mut active_frontier, mut next_frontier, mut active_edges, mut touched_heat,
+            heat_t, max_hops, nary_syn, cfg.signal_weights,
+        )
     }
 
     for fi in 0..active_frontier.len() { frontier_val[active_frontier[fi].to_u64()] = 0.0 }
@@ -872,7 +940,6 @@ priv fn run_flat_heat_kernel(
         }
     }
 
-    let out: Vec<PprHit> = Vec.with_capacity(heap.len())
     let denom = std.f64.max(max_linear.to_f64(), 1.0e-12)
     while heap.pop() is .Some(e) {
         let sc = std.f64.clamp(std.f64.pow(e.val.to_f64() / denom, 0.76), 0.0, 1.0)
@@ -891,7 +958,6 @@ priv fn run_flat_heat_kernel(
     topo.next_frontier_buf = move next_frontier
     topo.active_edges_buf = move active_edges
     topo.touched_heat_buf = move touched_heat
-    out
 }
 
 priv fn role_direction_weights(

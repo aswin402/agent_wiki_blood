@@ -135,7 +135,40 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.
         return 0
     }
 
-    let help = "Usage: agent_wiki [bench | stats <db> | sync <dir> <db> | search <db> <q> | pack <db> <budget> <q> | lint <db> | mcp <db> | daemon <db> <sock>]\n"
+    if cmd == "export-json" && args.len() >= 2 {
+        let db = args[1]
+        let (store, _) = agent_wiki.io.load_binary_snapshot(db) catch {
+            e => { std.sys.Stdio.eprintln("load error: ${std.text.show(e)}"); return 1 }
+        }
+        let j = agent_wiki.io.export_json_v15(store)
+        let jb: [u8] = j
+        std.sys.Stdio.write_out(jb)?
+        return 0
+    }
+
+    if cmd == "export-af" && args.len() >= 2 {
+        let db = args[1]
+        let (store, _) = agent_wiki.io.load_binary_snapshot(db) catch {
+            e => { std.sys.Stdio.eprintln("load error: ${std.text.show(e)}"); return 1 }
+        }
+        let af = agent_wiki.io.export_agent_file_af("agent_wiki", store)
+        let ab: [u8] = af
+        std.sys.Stdio.write_out(ab)?
+        return 0
+    }
+
+    if cmd == "export-dot" && args.len() >= 2 {
+        let db = args[1]
+        let (store, _) = agent_wiki.io.load_binary_snapshot(db) catch {
+            e => { std.sys.Stdio.eprintln("load error: ${std.text.show(e)}"); return 1 }
+        }
+        let dot = agent_wiki.graph.export_graphviz_dot(store, 200)
+        let db_b: [u8] = dot
+        std.sys.Stdio.write_out(db_b)?
+        return 0
+    }
+
+    let help = "Usage: agent_wiki [bench | stats <db> | sync <dir> <db> | search <db> <q> | pack <db> <budget> <q> | lint <db> | mcp <db> | daemon <db> <sock> | export-json <db> | export-af <db> | export-dot <db>]\n"
     let hb: [u8] = help
     std.sys.Stdio.write_out(hb)?
     0

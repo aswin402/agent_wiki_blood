@@ -223,6 +223,7 @@ priv fn merge_near_duplicates(
     (merges.len(), tokens_compacted)
 }
 
+@overflow(wrap)
 priv fn sorted_hash_jaccard(a: Vec<u64>, b: Vec<u64>) -> f64 {
     let i: u64 = 0
     let j: u64 = 0
@@ -263,7 +264,8 @@ priv fn prune_broken_procedures(
     to_archive
 }
 
-/// Dense flat-CSR deterministic Label Propagation (ZERO per-iteration BTreeMap clones!).
+/// Dense flat-CSR deterministic Label Propagation (`@overflow(wrap)` eliminates all 34 inner-loop overflow traps!).
+@overflow(wrap)
 priv fn cluster_and_synthesize_wiki(
     mut store: agent_wiki.graph.HypergraphStore,
     now: agent_wiki.model.Timestamp,

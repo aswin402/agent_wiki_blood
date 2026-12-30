@@ -1,0 +1,113 @@
+namespace agent_wiki.io
+
+/// Pure-Blood HTTP/1.1 Streamable MCP Server + SSE Framing + CSRF/Origin/SSRF Sandbox Guard (Tracks 40 & 49)!
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub host: str
+    pub origin: str
+    pub accept_sse: bool
+    pub body: str
+}
+
+/// Validates Host & Origin headers against DNS-rebinding / CSRF attacks (only loopback allowed!).
+pub fn is_safe_loopback_origin(host: str, origin: str) -> bool {
+    let h = std.text.ascii_lower_str(host.trim())
+    let host_ok = h.is_empty() || h.starts_with("127.0.0.1") || h.starts_with("localhost") || h.starts_with("[::1]")
+    if !host_ok { return false }
+    let o = std.text.ascii_lower_str(origin.trim())
+    if o.is_empty() { return true }
+    o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost") || o.starts_with("http://[::1]")
+}
+
+/// Validates outbound sidecar URLs against SSRF (blocks cloud metadata IPs like `169.254.169.254` and non-HTTP schemes!).
+pub fn is_safe_sidecar_url(url: str) -> bool {
+    let low = std.text.ascii_lower_str(url.trim())
+    if !(low.starts_with("http://") || low.starts_with("https://")) { return false }
+    if low.contains("169.254.169.254") || low.contains("metadata.google.internal") || low.contains("file://") {
+        return false
+    }
+    true
+}
+
+/// Parses a raw HTTP/1.1 request payload into `HttpRequest`.
+pub fn parse_http_request(raw: str) -> Option<HttpRequest> {
+    let split_pos = raw.find("\r\n\r\n") catch { _ => raw.find("\n\n") catch { _ => return .None } }
+    let sep_len: u64 = if raw.contains("\r\n\r\n") { 4 } else { 2 }
+    let head_v: view str = raw[0..split_pos]
+    let body_v: view str = raw[(split_pos + sep_len)..raw.len()]
+    let head = std.text.Builder.from_str(head_v).finish()
+    let body = std.text.Builder.from_str(body_v).finish()
+    let lines = head.lines()
+    if lines.is_empty() { return .None }
+
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 { return .None }
+    let method = parts[0].clone()
+    let path = parts[1].clone()
+    let host = ""
+    let origin = ""
+    let accept_sse = false
+
+    for i in 1..lines.len() {
+        let ln = lines[i].trim()
+        if (try ln.find(":")) is .Ok(col) {
+            let kv: view str = ln[0..col]
+            let vv: view str = ln[(col + 1)..ln.len()]
+            let k = std.text.ascii_lower_str(std.text.Builder.from_str(kv).finish().trim())
+            let v = std.text.Builder.from_str(vv).finish().trim()
+            if k == "host" { host = v }
+            else if k == "origin" { origin = v }
+            else if k == "accept" && std.text.ascii_lower_str(v).contains("text/event-stream") { accept_sse = true }
+        }
+    }
+    .Some(HttpRequest { method, path, host, origin, accept_sse, body })
+}
+
+/// Handles a Streamable HTTP/1.1 MCP request (`POST /mcp`, `GET /health`, `GET /wiki/...`) returning a complete HTTP/1.1 response!
+pub fn handle_http_mcp_request(
+    mut wiki: agent_wiki.AgentWiki,
+    raw_http: str,
+    profile: McpProfile,
+    now: agent_wiki.model.Timestamp,
+) -> str {
+    let .Some(req) = parse_http_request(raw_http) else {
+        return "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\n\r\nBad Request"
+    }
+    if !is_safe_loopback_origin(req.host, req.origin) {
+        return "HTTP/1.1 403 Forbidden\r\nContent-Length: 21\r\n\r\nCSRF Origin Forbidden"
+    }
+    if req.method == "GET" && req.path == "/health" {
+        let body = "{\"ok\":true,\"nodes\":${wiki.store.node_count()},\"edges\":${wiki.store.edge_count()}}"
+        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    }
+    if req.method == "POST" && req.path == "/mcp" {
+        let json_resp = handle_mcp_jsonrpc_line(mut wiki, req.body.trim(), profile, now)
+        if req.accept_sse {
+            let sse = "event: message\ndata: $json_resp\n\n"
+            return "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nContent-Length: ${sse.len()}\r\n\r\n$sse"
+        }
+        return "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${json_resp.len()}\r\n\r\n$json_resp"
+    }
+    "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found"
+}
+
+test "streamable HTTP MCP handles JSON, SSE framing, and blocks CSRF/SSRF attacks" {
+    let wiki = agent_wiki.AgentWiki.new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let _ = wiki.retain(agent_wiki.model.NodeDraft.new(.Fact, "WAL Sync", "Atomic commit durability", now))?
+
+    // 1. SSE Streamable MCP POST /mcp
+    let req_sse = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nAccept: text/event-stream\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"wiki_search\",\"arguments\":{\"query\":\"wal sync\"}}}"
+    let resp = handle_http_mcp_request(mut wiki, req_sse, .Core, now)
+    assert resp.contains("200 OK") && resp.contains("text/event-stream") && resp.contains("event: message") && resp.contains("WAL Sync")
+
+    // 2. CSRF evil Origin MUST be rejected with 403!
+    let req_csrf = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:8787\r\nOrigin: https://evil.attacker.com\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}"
+    let resp_csrf = handle_http_mcp_request(mut wiki, req_csrf, .Core, now)
+    assert resp_csrf.contains("403 Forbidden")
+
+    // 3. SSRF cloud metadata endpoint MUST be rejected!
+    assert is_safe_sidecar_url("http://127.0.0.1:8080/embedding")
+    assert !is_safe_sidecar_url("http://169.254.169.254/latest/meta-data/")
+}

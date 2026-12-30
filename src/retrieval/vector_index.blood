@@ -291,6 +291,7 @@ priv fn HnswIndex.sim_query_slot(idx: HnswIndex, q_i8: [i8], q_sum_128: i32, q_s
     dot.to_f32() * s2
 }
 
+@overflow(wrap)
 priv fn HnswIndex.sim_slots(idx: HnswIndex, a: u64, b: u64) -> f32 {
     let sa = idx.scales[a]
     let sb = idx.scales[b]
@@ -528,7 +529,8 @@ pub fn HnswIndex.remove(mut idx: HnswIndex, node_id: agent_wiki.model.NodeId) ->
     true
 }
 
-/// Ultra-fast Flat-Slab Layer-0 Beam Search with hoisted `VPDPBUSD` ZMM query register!
+/// Ultra-fast Flat-Slab Layer-0 Beam Search with hoisted `VPDPBUSD` ZMM query register (`@overflow(wrap)` kills all loop traps)!
+@overflow(wrap)
 priv fn HnswIndex.search_layer0_fast(
     mut idx: HnswIndex,
     q_i8: [i8],
@@ -615,6 +617,7 @@ priv fn HnswIndex.search_layer0_fast(
     out
 }
 
+@overflow(wrap)
 priv fn HnswIndex.search_upper_layer(
     mut idx: HnswIndex,
     q_i8: [i8],

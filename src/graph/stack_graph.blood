@@ -1,0 +1,198 @@
+namespace agent_wiki.graph
+
+/// `ast-grep` Structural CST Pattern Match with Metavariable Bindings (`$VAR`) + Auto-Fix (Track 33)!
+pub struct AstMatch {
+    pub line_no: u64
+    pub matched_text: str
+    pub bindings: Map<str, str>
+}
+
+/// Tokenizes code into structural CST atoms (identifiers, literals, punctuation) preserving metavariables (`$NAME`).
+priv fn cst_atoms(code: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw: [u8] = code
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if std.text.is_ascii_space(raw[i]) { i += 1; continue }
+        if raw[i] == '$' || std.text.is_ascii_alnum(raw[i]) || raw[i] == '_' {
+            let s = i
+            i += 1
+            while i < n && (std.text.is_ascii_alnum(raw[i]) || raw[i] == '_') { i += 1 }
+            if (try std.text.from_utf8_slice(raw[s..i])) is .Ok(tok) { out.push(move tok) }
+        } else {
+            if (try std.text.from_utf8_slice(raw[i..(i + 1)])) is .Ok(tok) { out.push(move tok) }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Matches an `ast-grep` structural pattern (e.g. `unwrap_or($DEF)` or `$X.unwrap()`) line-by-line with metavariable binding!
+pub fn match_ast_pattern(source: str, pattern: str) -> Vec<AstMatch> {
+    let p_atoms = cst_atoms(pattern)
+    if p_atoms.is_empty() { return [] }
+    let matches: Vec<AstMatch> = []
+    let lines = source.lines()
+    for li in 0..lines.len() {
+        let ln = lines[li]
+        let l_atoms = cst_atoms(ln)
+        if l_atoms.len() < p_atoms.len() { continue }
+        let max_start = l_atoms.len() - p_atoms.len()
+        for st in 0..=max_start {
+            let binds: Map<str, str> = Map.new()
+            let ok = true
+            for k in 0..p_atoms.len() {
+                let pa = p_atoms[k]
+                let la = l_atoms[st + k]
+                if pa.starts_with("$") && pa.len() >= 2 {
+                    if binds.get_view(pa) is .Some(prev) {
+                        if prev != la { ok = false; break }
+                    } else {
+                        binds.insert(pa.clone(), la.clone())
+                    }
+                } else if pa != la {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                matches.push(AstMatch { line_no: li + 1, matched_text: ln.trim(), bindings: binds })
+                break
+            }
+        }
+    }
+    matches
+}
+
+/// Applies an `ast-grep` metavariable fix template (e.g. `$X.expect("checked")`) across matched lines!
+pub fn apply_ast_fix(source: str, pattern: str, rewrite: str) -> (str, u64) {
+    let p_atoms = cst_atoms(pattern)
+    if p_atoms.is_empty() { return (source.clone(), 0) }
+    let lines = source.lines()
+    let sb = std.text.Builder.with_capacity(source.len() + 64)
+    let fixed: u64 = 0
+    for li in 0..lines.len() {
+        let ln = lines[li]
+        let ms = match_ast_pattern(ln, pattern)
+        if !ms.is_empty() {
+            let b = ms[0].bindings
+            let rep = rewrite.clone()
+            let bkeys = b.keys_view()
+            for ki in 0..bkeys.len() {
+                let k = bkeys[ki]
+                if b.get_view(k) is .Some(v) {
+                    rep = rep.replace(k, std.text.Builder.from_str(v).finish())
+                }
+            }
+            sb.push_str("$rep\n")
+            fixed += 1
+        } else {
+            sb.push_str("$ln\n")
+        }
+    }
+    (sb.finish(), fixed)
+}
+
+/// GitHub-Style Incremental Stack Graph (Push/Pop Symbol Scope Resolution across files/modules, Track 33)!
+@derive(Copy, Eq, Show)
+pub enum StackNodeKind {
+    PushSymbol
+    PopSymbol
+    Scope
+    Root
+}
+
+pub struct StackGraphNode {
+    pub id: u64
+    pub kind: StackNodeKind
+    pub symbol: str
+    pub file: str
+    pub line: u64
+}
+
+pub struct StackGraph {
+    pub nodes: Vec<StackGraphNode>
+    pub edges: Vec<(u64, u64)>
+}
+
+pub fn StackGraph.new() -> StackGraph { StackGraph { nodes: [], edges: [] } }
+
+pub fn StackGraph.add_node(mut sg: StackGraph, kind: StackNodeKind, symbol: str, file: str, line: u64) -> u64 {
+    let id = sg.nodes.len()
+    sg.nodes.push(StackGraphNode { id, kind, symbol: symbol.clone(), file: file.clone(), line })
+    id
+}
+
+pub fn StackGraph.add_edge(mut sg: StackGraph, from_id: u64, to_id: u64) {
+    sg.edges.push((from_id, to_id))
+}
+
+/// Resolves a `PushSymbol` reference node to its matching `PopSymbol` definition via balanced symbol-stack path search!
+pub fn StackGraph.resolve_definition(sg: StackGraph, ref_node_id: u64) -> Option<(str, u64)> {
+    if ref_node_id >= sg.nodes.len() { return .None }
+    let start = sg.nodes[ref_node_id]
+    if start.kind != .PushSymbol { return .None }
+    let target_sym = start.symbol
+
+    // BFS tracking symbol stack depth from `ref_node_id` to matching `PopSymbol(target_sym)`!
+    let visited: Vec<bool> = Vec.filled(sg.nodes.len(), false)
+    let queue: Vec<u64> = [ref_node_id]
+    let head: u64 = 0
+    visited[ref_node_id] = true
+
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        for e in sg.edges {
+            if e.0 == u {
+                let v = e.1
+                if v >= sg.nodes.len() || visited[v] { continue }
+                visited[v] = true
+                let vn = sg.nodes[v]
+                if vn.kind == .PopSymbol && vn.symbol == target_sym {
+                    return .Some((vn.file.clone(), vn.line))
+                }
+                queue.push(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Exports the hypergraph as a clean Graphviz DOT digraph (Track 39)!
+pub fn export_graphviz_dot(store: HypergraphStore, max_edges: u64) -> str {
+    let sb = std.text.Builder.with_capacity(1024)
+    sb.push_str("digraph agent_wiki {\n")
+    let emitted: u64 = 0
+    for e in store.edges {
+        if emitted >= max_edges { break }
+        if e.participants.len() >= 2 {
+            let a = e.participants[0].node.raw
+            let b = e.participants[1].node.raw
+            let lbl = e.label.replace("\"", "'")
+            sb.push_str("  n$a -> n$b [label=\"$lbl\"];\n")
+            emitted += 1
+        }
+    }
+    sb.push_str("}\n")
+    sb.finish()
+}
+
+test "ast-grep metavariable match + auto-fix and stack graph cross-file push/pop resolution" {
+    let src = "let a = cfg.unwrap()\nlet b = safe_val\nlet c = db.unwrap()\n"
+    let ms = match_ast_pattern(src, "$$OBJ.unwrap()")
+    assert ms.len() == 2 && ms[0].bindings.get_view("$$OBJ") == .Some("cfg")
+    let (fixed_src, n_fix) = apply_ast_fix(src, "$$OBJ.unwrap()", "let _ = $$OBJ?")
+    assert n_fix == 2 && fixed_src.contains("cfg?") && fixed_src.contains("db?")
+
+    let sg = StackGraph.new()
+    let r = sg.add_node(.PushSymbol, "HypergraphStore", "src/wiki.blood", 12)
+    let sc = sg.add_node(.Scope, "", "src/wiki.blood", 1)
+    let root = sg.add_node(.Root, "", "", 0)
+    let def_n = sg.add_node(.PopSymbol, "HypergraphStore", "src/graph/store.blood", 85)
+    sg.add_edge(r, sc)
+    sg.add_edge(sc, root)
+    sg.add_edge(root, def_n)
+    assert sg.resolve_definition(r) == .Some(("src/graph/store.blood", 85))
+}

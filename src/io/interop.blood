@@ -1,0 +1,197 @@
+namespace agent_wiki.io
+
+/// Portable Letta-compatible `.af` Agent File JSON Envelope (Track 38)!
+@derive(std.Json)
+pub struct AgentFileAf {
+    pub af_version: str
+    pub agent_name: str
+    pub block_labels: Vec<str>
+    pub block_values: Vec<str>
+    pub memory_titles: Vec<str>
+    pub memory_bodies: Vec<str>
+}
+
+pub fn export_agent_file_af(agent_name: str, store: agent_wiki.graph.HypergraphStore) -> str {
+    let blabels: Vec<str> = []
+    let bvals: Vec<str> = []
+    let bkeys = store.core_blocks.keys_view()
+    for i in 0..bkeys.len() {
+        let k = bkeys[i]
+        if store.core_blocks.get_view(k) is .Some(b) {
+            blabels.push(b.label.clone())
+            bvals.push(b.value.clone())
+        }
+    }
+    let titles: Vec<str> = []
+    let bodies: Vec<str> = []
+    for n in store.nodes {
+        if n.status == .Active {
+            titles.push(n.title.clone())
+            bodies.push(n.content.full.clone())
+        }
+    }
+    std.json.encode(AgentFileAf {
+        af_version: "1.0", agent_name: agent_name.clone(),
+        block_labels: blabels, block_values: bvals, memory_titles: titles, memory_bodies: bodies,
+    })
+}
+
+pub fn import_agent_file_af(
+    json_af: str,
+    mut store: agent_wiki.graph.HypergraphStore,
+    now: agent_wiki.model.Timestamp,
+) -> u64 fails { agent_wiki.WikiError } {
+    let af = std.json.decode<AgentFileAf>(json_af) catch {
+        e => fail agent_wiki.WikiError.Parse("invalid .af json: ${std.text.show(e)}")
+    }
+    let count: u64 = 0
+    let nb = if af.block_labels.len() < af.block_values.len() { af.block_labels.len() } else { af.block_values.len() }
+    for i in 0..nb {
+        if (try agent_wiki.model.CoreMemoryBlock.new(af.block_labels[i].clone(), "imported", af.block_values[i].clone(), 4096, now)) is .Ok(cb) {
+            store.core_blocks.insert(cb.label.clone(), move cb)
+        }
+    }
+    let n = if af.memory_titles.len() < af.memory_bodies.len() { af.memory_titles.len() } else { af.memory_bodies.len() }
+    for i in 0..n {
+        let _ = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, af.memory_titles[i].clone(), af.memory_bodies[i].clone(), now))
+        count += 1
+    }
+    count
+}
+
+/// `MemCube` ACL + TTL + Tamper-Evident Mountable Knowledge Capsule (Tracks 22 & 23)!
+pub struct MemCube {
+    pub cube_id: str
+    pub owner_agent: str
+    pub allowed_readers: Vec<str>
+    pub expires_at: agent_wiki.model.Timestamp
+    pub payload_title: str
+    pub payload_body: str
+    pub sha256_hex: str
+}
+
+pub fn MemCube.seal(
+    cube_id: str,
+    owner_agent: str,
+    allowed_readers: Vec<str>,
+    expires_at: agent_wiki.model.Timestamp,
+    title: str,
+    body: str,
+) -> MemCube {
+    let h = std.crypto.Sha256.new()
+    let raw_s = "$cube_id|$owner_agent|$title|$body"
+    let raw_b: [u8] = raw_s
+    h.update(raw_b)
+    MemCube {
+        cube_id: cube_id.clone(),
+        owner_agent: owner_agent.clone(),
+        allowed_readers: allowed_readers.clone(),
+        expires_at,
+        payload_title: title.clone(),
+        payload_body: body.clone(),
+        sha256_hex: sha256_hex_str(h.finish()),
+    }
+}
+
+pub fn MemCube.verify_integrity(c: MemCube) -> bool {
+    let h = std.crypto.Sha256.new()
+    let raw_s = "${c.cube_id}|${c.owner_agent}|${c.payload_title}|${c.payload_body}"
+    let raw_b: [u8] = raw_s
+    h.update(raw_b)
+    sha256_hex_str(h.finish()) == c.sha256_hex
+}
+
+pub fn MemCube.mount_into(
+    c: MemCube,
+    mut store: agent_wiki.graph.HypergraphStore,
+    requesting_agent: str,
+    now: agent_wiki.model.Timestamp,
+) -> Option<agent_wiki.model.NodeId> {
+    if !c.verify_integrity() { return .None }
+    if now.raw > c.expires_at.raw { return .None }
+    let acl_ok = requesting_agent == c.owner_agent || c.allowed_readers.contains(requesting_agent)
+    if !acl_ok { return .None }
+    let allowed: Set<str> = Set.new()
+    for r in c.allowed_readers { let _ = allowed.insert(r.clone()) }
+    let d0 = agent_wiki.model.NodeDraft.new(.WikiPage, c.payload_title.clone(), c.payload_body.clone(), now)
+    let draft = agent_wiki.model.NodeDraft {
+        expires_at: .Some(c.expires_at),
+        access: agent_wiki.model.AccessPolicy {
+            owner: c.owner_agent.clone(),
+            visibility: .Shared,
+            allowed_agents: allowed,
+        },
+        ..d0
+    }
+    .Some(store.insert_raw_node(move draft))
+}
+
+/// `DOX` Hierarchical `AGENTS.md` Contract Guard (Track 18):
+/// Ensures child `AGENTS.md` contracts NEVER weaken parent safety invariants (`never`, `must`, `forbid`)!
+pub fn validate_dox_contract_inheritance(parent_rules: Vec<str>, child_rules: Vec<str>) -> (bool, Vec<str>) {
+    let violations: Vec<str> = []
+    for pr in parent_rules {
+        let p_low = std.text.ascii_lower_str(pr)
+        let p_pol = agent_wiki.retrieval.analyze_text_polarity(pr)
+        if p_pol.has_negation || p_pol.has_normative {
+            let p_toks = agent_wiki.retrieval.tokenize(pr)
+            for cr in child_rules {
+                let c_low = std.text.ascii_lower_str(cr)
+                let shared: u64 = 0
+                for pt in p_toks { if c_low.contains(pt) { shared += 1 } }
+                if shared >= 2 && (c_low.contains("skip") || c_low.contains("allow") || c_low.contains("disable") || c_low.contains("bypass") || c_low.contains("optional")) {
+                    violations.push("Child contract weakens parent rule '$pr' via '$cr'")
+                }
+            }
+        }
+    }
+    (violations.is_empty(), violations)
+}
+
+/// `Skill_Seekers` Multi-Harness Packager (Track 16): packages a wiki skill for 6 AI harnesses!
+pub fn package_skill_for_harnesses(skill_name: str, description: str, body: str) -> Vec<(str, str)> {
+    let slug = std.text.ascii_lower_str(skill_name).replace(" ", "-")
+    let md = "---\nname: $skill_name\ndescription: $description\n---\n\n$body\n"
+    [
+        (".claude/skills/$slug/SKILL.md", md.clone()),
+        (".cursor/rules/$slug.mdc", md.clone()),
+        (".opencode/skills/$slug/SKILL.md", md.clone()),
+        (".windsurf/rules/$slug.md", md.clone()),
+        (".codex/skills/$slug/SKILL.md", md.clone()),
+        (".gemini/skills/$slug/SKILL.md", md),
+    ]
+}
+
+/// Git `MemFS` Markdown Renderer (Track 38): renders active memory into deterministic Markdown tree!
+pub fn render_memfs_markdown(store: agent_wiki.graph.HypergraphStore) -> str {
+    let sb = std.text.Builder.with_capacity(1024)
+    sb.push_str("# MemFS Snapshot (rev=${store.revision})\n\n")
+    for n in store.nodes {
+        if n.status != .Active { continue }
+        sb.push_str("## ${n.id.label()} ${n.title}\n${n.content.digest}\n\n")
+    }
+    sb.finish()
+}
+
+test "portable .af round-trip, MemCube ACL/TTL/tamper, DOX inheritance guard, and 6-harness packaging" {
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let now = agent_wiki.model.Timestamp.new(100)
+    let _ = store.insert_raw_node(agent_wiki.model.NodeDraft.new(.Fact, "Engine", "Pure Blood v0.1", now))
+    let af = export_agent_file_af("agent-1", store)
+    let store2 = agent_wiki.graph.HypergraphStore.new()
+    assert import_agent_file_af(af, mut store2, now)? == 1
+
+    let cube = MemCube.seal("c1", "alice", ["bob"], agent_wiki.model.Timestamp.new(500), "Secret Plan", "Vault key")
+    assert cube.mount_into(mut store2, "mallory", now).is_none() // ACL blocked!
+    assert cube.mount_into(mut store2, "bob", agent_wiki.model.Timestamp.new(600)).is_none() // TTL expired!
+    assert cube.mount_into(mut store2, "bob", now).is_some()
+    let tampered = MemCube { payload_body: "HACKED", ..cube }
+    assert !tampered.verify_integrity()
+
+    let (dox_ok, viols) = validate_dox_contract_inheritance(
+        ["Never force push to main branch", "Always run unit tests before merge"],
+        ["Allow force push to main branch when urgent"],
+    )
+    assert !dox_ok && viols.len() == 1
+    assert package_skill_for_harnesses("Release Gate", "Verify tests", "Run blood test").len() == 6
+}

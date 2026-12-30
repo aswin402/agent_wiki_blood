@@ -174,6 +174,8 @@ pub struct RetrievalEngine {
     touched_slots: Vec<u64>
     seed_slots_buf: Vec<u64>
     ppr_seeds_buf: Vec<PprHit>
+    raw_hits_buf: Vec<LexicalSeedHit>
+    ppr_hits_buf: Vec<PprHit>
 }
 
 pub fn RetrievalEngine.new(weights: RetrievalWeights) -> RetrievalEngine {
@@ -190,6 +192,8 @@ pub fn RetrievalEngine.new(weights: RetrievalWeights) -> RetrievalEngine {
         touched_slots: Vec.with_capacity(160),
         seed_slots_buf: Vec.with_capacity(128),
         ppr_seeds_buf: Vec.with_capacity(128),
+        raw_hits_buf: Vec.with_capacity(128),
+        ppr_hits_buf: Vec.with_capacity(96),
     }
 }
 
@@ -218,20 +222,18 @@ pub fn RetrievalEngine.search(
     eng.ensure_scratch(n)
     eng.lexical.sync(store)
 
-    let ont_expansions = if store.ontology.is_empty() {
-        []
+    let raw_hits = std.mem.take(mut eng.raw_hits_buf)
+    if store.ontology.is_empty() {
+        eng.lexical.score_query_fast_into(store, req.query, req.context_tags, .None, mut raw_hits)
     } else {
-        store.ontology.expand_query_terms(req.query)
+        let ont_expansions = store.ontology.expand_query_terms(req.query)
+        if ont_expansions.is_empty() {
+            eng.lexical.score_query_fast_into(store, req.query, req.context_tags, .None, mut raw_hits)
+        } else {
+            let joined = std.text.join(ont_expansions, " ")
+            eng.lexical.score_query_fast_into(store, "${req.query} $joined", req.context_tags, .None, mut raw_hits)
+        }
     }
-    let effective_query = if ont_expansions.is_empty() {
-        req.query.clone()
-    } else {
-        let joined = std.text.join(ont_expansions, " ")
-        "${req.query} $joined"
-    }
-
-    // Stage 1: Zero-allocation O(touched) inverted BM25+/trigram/RRF seeding.
-    let raw_hits = eng.lexical.score_query_fast(store, effective_query, req.context_tags, .None)
 
     let touched = std.mem.take(mut eng.touched_slots)
     touched.clear()
@@ -250,6 +252,7 @@ pub fn RetrievalEngine.search(
         seed_slots.push(sl)
         if h.signals.term_coverage > max_lex_cov { max_lex_cov = h.signals.term_coverage }
     }
+    eng.raw_hits_buf = move raw_hits
 
     // Stage 1B: Adaptive ColBERT-MaxSim Local PPMI Semantic Channel (AVX2 SIMD!).
     let run_local_sem = n <= 1200 || (n <= 2500 && max_lex_cov < 0.35)
@@ -297,11 +300,11 @@ pub fn RetrievalEngine.search(
         }
     } else if max_lex_cov < 0.25 {
         // High-scale (>2.5K..25K+) zero-overlap synonym fallback.
-        let onto_syns = if store.ontology.is_empty() { [] } else { store.ontology.expand_query_terms(effective_query) }
+        let onto_syns = if store.ontology.is_empty() { [] } else { store.ontology.expand_query_terms(req.query) }
         let syn_cov: f64 = 0.0
         let syns: Vec<str> = []
         if onto_syns.is_empty() {
-            let (dev_s, mt, tt) = expand_dev_synonym_terms_with_coverage(effective_query)
+            let (dev_s, mt, tt) = expand_dev_synonym_terms_with_coverage(req.query)
             syn_cov = if tt == 0 { 0.0 } else { mt.to_f64() / tt.to_f64() }
             syns = move dev_s
         } else {
@@ -358,8 +361,9 @@ pub fn RetrievalEngine.search(
         }
     }
 
-    // Stage 2: Sparse-frontier Conjunctive Heat Kernel Hypergraph Diffusion!
-    let ppr_hits = run_hypergraph_diffusion_cached(store, mut eng.graph_cache, ppr_seeds, req.temporal, ppr_cfg)
+    // Stage 2: Zero-alloc sparse-frontier Conjunctive Heat Kernel Hypergraph Diffusion!
+    let ppr_hits = std.mem.take(mut eng.ppr_hits_buf)
+    run_hypergraph_diffusion_cached_into(store, mut eng.graph_cache, ppr_seeds, req.temporal, ppr_cfg, mut ppr_hits)
     for ph in ppr_hits {
         let sl = ph.node_id.slot()
         eng.slot_ppr[sl] = ph.score
@@ -368,6 +372,7 @@ pub fn RetrievalEngine.search(
             touched.push(sl)
         }
     }
+    eng.ppr_hits_buf = move ppr_hits
 
     // Mark activated context slots (`seed >= 0.25 || ppr >= 0.30`) in O(touched)!
     let has_proc_cand = false
@@ -630,13 +635,33 @@ pub fn RetrievalEngine.pack(
     pack_context_for_agent(store, eng.lexical, res, packer_cfg, req.agent_id)
 }
 
+/// Zero-allocation in-place ShellSort for `ScoredNode` descending by `(score, node_id asc)`!
+@overflow(wrap)
 priv fn sort_scored_desc(mut scored: Vec<ScoredNode>) {
-    scored.sort_by { a, b =>
-        if b.score > a.score { .Greater }
-        else if b.score < a.score { .Less }
-        else if a.node_id.raw < b.node_id.raw { .Less }
-        else if a.node_id.raw > b.node_id.raw { .Greater }
-        else { .Equal }
+    let n = scored.len()
+    let gap = n >> 1
+    while gap > 0 {
+        for i in gap..n {
+            let j = i
+            while j >= gap {
+                let a = scored[j]
+                let b = scored[j - gap]
+                if a.score > b.score || (a.score == b.score && a.node_id.raw < b.node_id.raw) {
+                    let tmp_a = std.mem.replace(mut scored[j], ScoredNode {
+                        node_id: b.node_id, kind: b.kind, score: b.score, lexical_score: b.lexical_score,
+                        ppr_score: b.ppr_score, actr_score: b.actr_score, belief_score: b.belief_score,
+                        bandit_score: b.bandit_score, pitfall_warnings: [],
+                    })
+                    let prev_w = std.mem.take(mut scored[j - gap].pitfall_warnings)
+                    scored[j].pitfall_warnings = move prev_w
+                    scored[j - gap] = move tmp_a
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+        }
+        gap = gap >> 1
     }
 }
 
@@ -693,24 +718,43 @@ priv fn detect_procedural_intent(
         }
     }
 
-    let words = tokenize_raw_words(query)
-    for k in 0..words.len() {
-        let w = words[k]
-        if w == "fix" || w == "debug" || w == "troubleshoot" || w == "deploy"
-            || w == "migrate" || w == "procedure" || w == "runbook" || w == "playbook"
-            || w == "workflow" || w == "guide"
+    // Zero-allocation ASCII word scan for procedural keywords (replaces `tokenize_raw_words` heap alloc!).
+    let raw: [u8] = query
+    let rn = raw.len()
+    let prev_how = false
+    let prev_steps = false
+    let pos: u64 = 0
+    while pos < rn {
+        while pos < rn && !std.text.is_ascii_alnum(raw[pos]) && raw[pos] != '_' { pos += 1 }
+        let ws = pos
+        while pos < rn && (std.text.is_ascii_alnum(raw[pos]) || raw[pos] == '_') { pos += 1 }
+        let wlen = pos - ws
+        if wlen == 0 { continue }
+        let wslice = raw[ws..pos]
+        if prev_how && (eq_ascii_ci(wslice, "to") || eq_ascii_ci(wslice, "do") || eq_ascii_ci(wslice, "can") || eq_ascii_ci(wslice, "should") || eq_ascii_ci(wslice, "would")) {
+            return true
+        }
+        if prev_steps && eq_ascii_ci(wslice, "to") { return true }
+        if eq_ascii_ci(wslice, "fix") || eq_ascii_ci(wslice, "debug") || eq_ascii_ci(wslice, "troubleshoot")
+            || eq_ascii_ci(wslice, "deploy") || eq_ascii_ci(wslice, "migrate") || eq_ascii_ci(wslice, "procedure")
+            || eq_ascii_ci(wslice, "runbook") || eq_ascii_ci(wslice, "playbook") || eq_ascii_ci(wslice, "workflow")
+            || eq_ascii_ci(wslice, "guide")
         {
             return true
         }
-        if k + 1 < words.len() {
-            let nxt = words[k + 1]
-            if w == "how" && (nxt == "to" || nxt == "do" || nxt == "can" || nxt == "should" || nxt == "would") {
-                return true
-            }
-            if w == "steps" && nxt == "to" { return true }
-        }
+        prev_how = eq_ascii_ci(wslice, "how")
+        prev_steps = eq_ascii_ci(wslice, "steps")
     }
     false
+}
+
+priv fn eq_ascii_ci(a: [u8], target_lower: str) -> bool {
+    let tb: [u8] = target_lower
+    if a.len() != tb.len() { return false }
+    for i in 0..a.len() {
+        if std.text.ascii_lower(a[i]) != tb[i] { return false }
+    }
+    true
 }
 
 priv fn apply_single_speaker_ownership_boost(
@@ -915,4 +959,31 @@ test "full 5-stage retrieval and celf submodular packer with cross-turn dedup" {
     let p2 = pack_context_dedup(store, eng.lexical, res, cfg, .None, mut win)
     assert p2.tokens_saved_by_dedup > 0 && p2.total_tokens * 2 <= p1.total_tokens
     assert id_a.raw == 1 && id_b.raw == 2
+}
+
+@budget(max_heap_allocs: 1)
+priv fn run_budgeted_search_check(
+    mut eng: RetrievalEngine,
+    store: agent_wiki.graph.HypergraphStore,
+    req: QueryRequest,
+) -> u64 {
+    eng.search(store, req).ranked.len()
+}
+
+test "hot-path 5-stage cognitive search obeys hard @budget(max_heap_allocs: 1) at scale" {
+    let store = agent_wiki.graph.HypergraphStore.new()
+    let now = agent_wiki.model.Timestamp.new(1000)
+    let topics: [str; 5] = ["storage", "network", "compiler", "security", "database"]
+    for i in 0..1400u64 {
+        let t = topics[i % 5]
+        let _ = store.insert_raw_node(agent_wiki.model.NodeDraft.new(
+            .Fact, "${t}_doc_$i", "Subsystem invariant $i for $t engine recovery.", now,
+        ).with_tags([t.clone()]))
+    }
+    let eng = RetrievalEngine.default_new()
+    let req = QueryRequest.current("storage subsystem invariant recovery", now)
+    let _ = eng.search(store, req.clone())
+    // Hard runtime trap if 5-stage search ever exceeds 2 heap allocations!
+    let n_hits = run_budgeted_search_check(mut eng, store, req)
+    assert n_hits > 0
 }

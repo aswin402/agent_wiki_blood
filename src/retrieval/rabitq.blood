@@ -169,6 +169,7 @@ priv fn quantize_rot_query(rot_q: [f32], padded_dim: u64, mut q_i8_dst: Vec<i8>)
 
 /// Hardware AVX-512 VNNI (`VPDPBUSD`) RaBitQ-4bit inner product for arbitrary `padded_dim`!
 @inline(always)
+@overflow(wrap)
 priv fn rabitq_vnni_dot_generic(
     q_i8: [i8],
     q_scale: f32,
@@ -432,8 +433,8 @@ priv fn Rabitq4BitHnswIndex.prune_rq_upper(mut idx: Rabitq4BitHnswIndex, slot: u
     idx.upper_neighbors[slot][ul] = move pruned
 }
 
-/// Ultra-Fast Flat-Slab Layer-0 Beam Search with Hoisted AVX-512 VNNI (`VPDPBUSD`) Registers!
-/// For 128d vectors: 5 SIMD instructions per candidate (1 cache line load + AND + SHR + 2x VPDPBUSD)!
+/// Ultra-Fast Flat-Slab Layer-0 Beam Search with Hoisted AVX-512 VNNI (`VPDPBUSD`) Registers (`@overflow(wrap)` kills 38 loop traps)!
+@overflow(wrap)
 priv fn Rabitq4BitHnswIndex.search_layer0_vnni(
     mut idx: Rabitq4BitHnswIndex,
     q_i8: [i8],
@@ -521,6 +522,7 @@ priv fn Rabitq4BitHnswIndex.search_layer0_vnni(
     out
 }
 
+@overflow(wrap)
 priv fn Rabitq4BitHnswIndex.search_upper_vnni(
     mut idx: Rabitq4BitHnswIndex,
     q_i8: [i8],
@@ -729,7 +731,8 @@ pub fn Rabitq4BitHnswIndex.save_rq4(idx: Rabitq4BitHnswIndex, path: str) -> u64 
     b.len()
 }
 
-/// Loads `.rq4` v3 binary cache directly into flat slabs with minimal allocations!
+/// Loads `.rq4` v3 binary cache directly into flat slabs with minimal allocations (`@overflow(wrap)` tight reader)!
+@overflow(wrap)
 pub fn Rabitq4BitHnswIndex.load_rq4(path: str) -> Rabitq4BitHnswIndex needs { std.sys.Fs } fails { agent_wiki.WikiError } {
     let raw = std.sys.Fs.read(path) catch {
         e => fail agent_wiki.WikiError.Io(std.text.show(e))
